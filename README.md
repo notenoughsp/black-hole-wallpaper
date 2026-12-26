@@ -52,3 +52,7 @@ Command line:
 Needs Rust with the MSVC toolchain. Run `cargo build --release`, then copy `target\release\black-hole.exe`
 to `BlackHole.exe`. The first start after a build takes a moment longer, because the graphics driver
 compiles the shaders.
+
+## License
+
+MIT, see [LICENSE](LICENSE). Uses the `windows` crates by Microsoft (MIT or Apache 2.0).
