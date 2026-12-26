@@ -1,0 +1,725 @@
+//! Direct3D 11 renderer. Runs on its own thread so a slow or lost graphics device can
+//! never block the window thread (and with it the desktop).
+
+use std::sync::mpsc::{Receiver, SyncSender};
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{HMODULE, HWND, RECT};
+use windows::Win32::Graphics::Direct3D::*;
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::*;
+use windows::core::{Interface, Result};
+
+use crate::log;
+
+macro_rules! cso {
+    ($n:literal) => {
+        include_bytes!(concat!(env!("OUT_DIR"), "/", $n, ".cso"))
+    };
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct Settings {
+    pub quality: usize, // index into SCALES
+    pub fps: u32,
+    pub dim: bool,
+}
+
+pub const SCALES: [f32; 3] = [0.5, 0.75, 1.0];
+
+#[derive(Clone, Copy)]
+pub struct Target {
+    pub hwnd: isize,
+    pub w: u32,
+    pub h: u32,
+    pub stars: bool, // only the sky, no black hole
+    /// Camera to use, and for a plain sky how many screens it is away from the hole:
+    /// it then shows the sky next to it, as if both were windows of one room.
+    pub look: usize,
+    pub side: i32,
+}
+
+pub enum Cmd {
+    /// New set of windows. The sender is answered once the old ones are released.
+    Targets(Vec<Target>, SyncSender<()>),
+    Settings(Settings),
+    /// Bit n = draw on target n. Zero lets the thread sleep.
+    Active(u32),
+    Quit,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Consts {
+    res: [f32; 2],
+    src_texel: [f32; 2],
+    shift: [f32; 2],
+    tan_x: f32,
+    aspect: f32,
+    incl: f32,
+    roll: f32,
+    azimuth: f32,
+    dim: f32,
+    gas: f32,
+    time: f32,
+    pix_ang: f32,
+    bloom: f32,
+    frame: f32,
+    cam_r: f32,
+    lens: f32,
+    sky_gain: f32,
+    never: f32,
+    yaw: f32,
+    pad: [f32; 2],
+    meteor: [f32; 4],
+    flares: [[f32; 4]; 3],
+}
+
+struct Tex {
+    tex: ID3D11Texture2D,
+    rtv: ID3D11RenderTargetView,
+    srv: ID3D11ShaderResourceView,
+    w: u32,
+    h: u32,
+}
+
+const SKY: u32 = 4096;
+
+struct Gpu {
+    dev: ID3D11Device,
+    ctx: ID3D11DeviceContext,
+    vs: ID3D11VertexShader,
+    bake: ID3D11PixelShader,
+    scene: ID3D11PixelShader,
+    down: ID3D11PixelShader,
+    up: ID3D11PixelShader,
+    fin: ID3D11PixelShader,
+    cb: ID3D11Buffer,
+    samplers: [Option<ID3D11SamplerState>; 2],
+    add: ID3D11BlendState,
+    noise: Tex,
+    sky: Tex,
+}
+
+struct View {
+    stars: bool,
+    w: u32,
+    h: u32,
+    base: Consts,
+    swap: Option<IDXGISwapChain1>,
+    out: ID3D11Texture2D,
+    out_rtv: ID3D11RenderTargetView,
+    maps: Vec<Tex>, // solved light paths, empty for a plain sky
+    scene: Tex,
+    bloom: Vec<Tex>,
+}
+
+fn make<T>(f: impl FnOnce(&mut Option<T>) -> Result<()>) -> Result<T> {
+    let mut o = None;
+    f(&mut o)?;
+    Ok(o.unwrap())
+}
+
+impl Gpu {
+    fn new() -> Result<Gpu> {
+        unsafe {
+            let mut dev = None;
+            let mut ctx = None;
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_FLAG(0),
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut dev),
+                None,
+                Some(&mut ctx),
+            )?;
+            let (dev, ctx): (ID3D11Device, ID3D11DeviceContext) = (dev.unwrap(), ctx.unwrap());
+            let ps = |b: &[u8]| make(|o| dev.CreatePixelShader(b, None, Some(o)));
+            let sampler = |filter, mode, aniso| {
+                make(|o| {
+                    dev.CreateSamplerState(
+                        &D3D11_SAMPLER_DESC {
+                            Filter: filter,
+                            AddressU: mode,
+                            AddressV: mode,
+                            AddressW: mode,
+                            MaxAnisotropy: aniso,
+                            ComparisonFunc: D3D11_COMPARISON_NEVER,
+                            MaxLOD: f32::MAX,
+                            ..Default::default()
+                        },
+                        Some(o),
+                    )
+                })
+            };
+            let mut blend = D3D11_BLEND_DESC::default();
+            blend.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: true.into(),
+                SrcBlend: D3D11_BLEND_ONE,
+                DestBlend: D3D11_BLEND_ONE,
+                BlendOp: D3D11_BLEND_OP_ADD,
+                SrcBlendAlpha: D3D11_BLEND_ONE,
+                DestBlendAlpha: D3D11_BLEND_ONE,
+                BlendOpAlpha: D3D11_BLEND_OP_ADD,
+                RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+            };
+            let g = Gpu {
+                vs: make(|o| dev.CreateVertexShader(cso!("vs_full"), None, Some(o)))?,
+                bake: ps(cso!("ps_bake"))?,
+                scene: ps(cso!("ps_scene"))?,
+                down: ps(cso!("ps_down"))?,
+                up: ps(cso!("ps_up"))?,
+                fin: ps(cso!("ps_final"))?,
+                cb: make(|o| {
+                    dev.CreateBuffer(
+                        &D3D11_BUFFER_DESC {
+                            ByteWidth: size_of::<Consts>() as u32,
+                            Usage: D3D11_USAGE_DEFAULT,
+                            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                            ..Default::default()
+                        },
+                        None,
+                        Some(o),
+                    )
+                })?,
+                samplers: [
+                    Some(sampler(D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_TEXTURE_ADDRESS_CLAMP, 1)?),
+                    Some(sampler(D3D11_FILTER_ANISOTROPIC, D3D11_TEXTURE_ADDRESS_WRAP, 6)?),
+                ],
+                add: make(|o| dev.CreateBlendState(&blend, Some(o)))?,
+                noise: tex(&dev, 4096, 1024, DXGI_FORMAT_R8G8B8A8_UNORM, true)?,
+                sky: tex(&dev, SKY, SKY, DXGI_FORMAT_R11G11B10_FLOAT, true)?,
+                dev,
+                ctx,
+            };
+            let ps_noise = make(|o| g.dev.CreatePixelShader(cso!("ps_noise"), None, Some(o)))?;
+            let ps_sky = make(|o| g.dev.CreatePixelShader(cso!("ps_sky"), None, Some(o)))?;
+            let c = Consts::default();
+            g.pass(&ps_noise, &[&g.noise.rtv], (g.noise.w, g.noise.h), &[], &c, false);
+            g.ctx.GenerateMips(&g.noise.srv);
+            // The sky is a lot of work once: hand it to the card in small strips.
+            let strips = make(|o| {
+                g.dev.CreateRasterizerState(
+                    &D3D11_RASTERIZER_DESC {
+                        FillMode: D3D11_FILL_SOLID,
+                        CullMode: D3D11_CULL_NONE,
+                        DepthClipEnable: true.into(),
+                        ScissorEnable: true.into(),
+                        ..Default::default()
+                    },
+                    Some(o),
+                )
+            })?;
+            g.ctx.RSSetState(&strips);
+            for y in (0..SKY as i32).step_by(256) {
+                g.ctx.RSSetScissorRects(Some(&[RECT { left: 0, top: y, right: SKY as i32, bottom: y + 256 }]));
+                g.pass(&ps_sky, &[&g.sky.rtv], (SKY, SKY), &[], &c, false);
+                g.ctx.Flush();
+            }
+            g.ctx.RSSetState(None);
+            g.ctx.GenerateMips(&g.sky.srv);
+            Ok(g)
+        }
+    }
+
+    fn pass(
+        &self,
+        ps: &ID3D11PixelShader,
+        rtvs: &[&ID3D11RenderTargetView],
+        size: (u32, u32),
+        srvs: &[Option<&ID3D11ShaderResourceView>],
+        c: &Consts,
+        add: bool,
+    ) {
+        unsafe {
+            let x = &self.ctx;
+            x.PSSetShaderResources(0, Some(&[None, None, None, None, None]));
+            let r: Vec<_> = rtvs.iter().map(|r| Some((*r).clone())).collect();
+            x.OMSetRenderTargets(Some(&r), None);
+            if add {
+                x.OMSetBlendState(&self.add, None, u32::MAX);
+            } else {
+                x.OMSetBlendState(None, None, u32::MAX);
+            }
+            x.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                Width: size.0 as f32,
+                Height: size.1 as f32,
+                MaxDepth: 1.0,
+                ..Default::default()
+            }]));
+            x.UpdateSubresource(&self.cb, 0, None, c as *const _ as _, 0, 0);
+            x.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            x.VSSetShader(&self.vs, None);
+            x.PSSetShader(ps, None);
+            x.PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
+            x.PSSetSamplers(0, Some(&self.samplers));
+            let s: Vec<_> = srvs.iter().map(|s| s.cloned()).collect();
+            if !s.is_empty() {
+                x.PSSetShaderResources(0, Some(&s));
+            }
+            x.Draw(3, 0);
+        }
+    }
+
+    fn view(&self, t: Target, scale: f32) -> Result<View> {
+        unsafe {
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: t.w,
+                Height: t.h,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+                ..Default::default()
+            };
+            let (swap, out) = if t.hwnd != 0 {
+                let dx: IDXGIDevice = self.dev.cast()?;
+                let fac: IDXGIFactory2 = dx.GetAdapter()?.GetParent()?;
+                let hwnd = HWND(t.hwnd as _);
+                let s = fac.CreateSwapChainForHwnd(&self.dev, hwnd, &desc, None, None)?;
+                let _ = fac.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+                let b: ID3D11Texture2D = s.GetBuffer(0)?;
+                (Some(s), b)
+            } else {
+                (None, tex(&self.dev, t.w, t.h, DXGI_FORMAT_R8G8B8A8_UNORM, false)?.tex)
+            };
+            let out_rtv = make(|o| self.dev.CreateRenderTargetView(&out, None, Some(o)))?;
+            let sw = ((t.w as f32 * scale) as u32).max(64);
+            let sh = ((t.h as f32 * scale) as u32).max(64);
+
+            // Every screen gets its own view of the hole.
+            let (incl, roll, sx) = [(81.5f32, -9.0f32, 0.10), (76.0, 11.0, -0.12), (84.5, 5.0, 0.06)][t.look % 3];
+            let aspect = sh as f32 / sw as f32;
+            // Portrait screens: keep the whole disk in the picture.
+            let tan_x = 0.70 * (0.5625 / aspect).clamp(0.75, 1.6);
+            let half = tan_x.atan();
+            let yaw = match t.side {
+                0 => 0.0,
+                n if n < 0 => -((tan_x + sx).atan() + half) + 2.0 * half * (n + 1) as f32,
+                n => (tan_x - sx).atan() + half + 2.0 * half * (n - 1) as f32,
+            };
+            let base = Consts {
+                yaw: if t.stars { yaw } else { 0.0 },
+                res: [sw as f32, sh as f32],
+                shift: if t.stars { [0.0; 2] } else { [sx, 0.015] },
+                lens: if t.stars { 0.0 } else { 1.0 },
+                tan_x,
+                aspect,
+                incl: incl.to_radians(),
+                roll: roll.to_radians(),
+                // Stars keep their size on very fine screens.
+                pix_ang: 2.0 * tan_x / (sw as f32).min(2560.0),
+                bloom: if t.stars { 0.045 } else { 0.080 },
+                sky_gain: if t.stars { 1.0 } else { 0.40 }, // the hole is the main thing
+                cam_r: 48.0,
+                ..Default::default()
+            };
+            let mut bloom = vec![];
+            let (mut bw, mut bh) = (sw / 2, sh / 2);
+            while bloom.len() < 7 && bw.min(bh) >= 8 {
+                bloom.push(tex(&self.dev, bw, bh, DXGI_FORMAT_R11G11B10_FLOAT, false)?);
+                bw /= 2;
+                bh /= 2;
+            }
+            let v = View {
+                stars: t.stars,
+                w: t.w,
+                h: t.h,
+                base,
+                swap,
+                out,
+                out_rtv,
+                maps: if t.stars {
+                    vec![]
+                } else {
+                    vec![
+                        tex(&self.dev, sw, sh, DXGI_FORMAT_R32G32_FLOAT, false)?,
+                        tex(&self.dev, sw, sh, DXGI_FORMAT_R16G16B16A16_UNORM, false)?,
+                        tex(&self.dev, sw, sh, DXGI_FORMAT_R16G16B16A16_UNORM, false)?,
+                    ]
+                },
+                scene: tex(&self.dev, sw, sh, DXGI_FORMAT_R11G11B10_FLOAT, false)?,
+                bloom,
+            };
+            if !v.maps.is_empty() {
+                let r: Vec<_> = v.maps.iter().map(|m| &m.rtv).collect();
+                self.pass(&self.bake, &r, (sw, sh), &[], &v.base, false);
+                self.ctx.Flush();
+            }
+            Ok(v)
+        }
+    }
+
+    fn draw(&self, v: &View, time: f64, frame: u32, bright: f32) -> Result<()> {
+        // One trip of the camera around the hole takes an hour. The gas pattern is
+        // carried along by the orbits; two copies fade into each other so that the
+        // shear never winds it up completely.
+        const LIFE: f64 = 110.0;
+        const SPEED: f64 = 2.5; // orbit time per second
+        const FLARE: f64 = 44.0; // seconds
+        let flare = |k: f64| {
+            let x = time / FLARE + k / 3.0;
+            let (n, p) = (x.floor(), x.fract());
+            let rnd = |j: f64| ((n * 0.7548777 + k * 0.31 + j * 0.5698403).fract() * 57.3).fract() as f32;
+            let glow = (p * std::f64::consts::PI).sin().powf(1.3) as f32;
+            [6.4 + 4.5 * rnd(0.0), rnd(1.0), (p * FLARE * SPEED) as f32, glow * (0.3 + 0.7 * rnd(2.0))]
+        };
+        let mut c = v.base;
+        c.azimuth = ((time / 3600.0 + 0.12).fract() * std::f64::consts::TAU) as f32;
+        c.gas = (time * SPEED / LIFE).rem_euclid(64.0) as f32;
+        c.flares = [flare(0.0), flare(1.0), flare(2.0)];
+        c.frame = (frame % 64) as f32;
+        c.dim = bright;
+        c.time = (time % 7200.0) as f32;
+        c.meteor = meteor(time);
+
+        let s = &v.scene;
+        self.pass(
+            &self.scene,
+            &[&s.rtv],
+            (s.w, s.h),
+            &[
+                v.maps.first().map(|m| &m.srv),
+                v.maps.get(1).map(|m| &m.srv),
+                v.maps.get(2).map(|m| &m.srv),
+                Some(&self.noise.srv),
+                Some(&self.sky.srv),
+            ],
+            &c,
+            false,
+        );
+        let mut src = s;
+        for b in &v.bloom {
+            c.src_texel = [1.0 / src.w as f32, 1.0 / src.h as f32];
+            self.pass(&self.down, &[&b.rtv], (b.w, b.h), &[Some(&src.srv)], &c, false);
+            src = b;
+        }
+        c.bloom = 0.85; // wide glow is weaker than narrow glow
+        for i in (1..v.bloom.len()).rev() {
+            let (src, dst) = (&v.bloom[i], &v.bloom[i - 1]);
+            c.src_texel = [1.0 / src.w as f32, 1.0 / src.h as f32];
+            self.pass(&self.up, &[&dst.rtv], (dst.w, dst.h), &[Some(&src.srv)], &c, true);
+        }
+        c.bloom = v.base.bloom;
+        let wide = &v.bloom[2.min(v.bloom.len() - 1)];
+        let srvs = [Some(&s.srv), Some(&v.bloom[0].srv), Some(&wide.srv)];
+        self.pass(&self.fin, &[&v.out_rtv], (v.w, v.h), &srvs, &c, false);
+        if let Some(sc) = &v.swap {
+            unsafe { sc.Present(0, DXGI_PRESENT(0)).ok()? };
+        }
+        Ok(())
+    }
+}
+
+/// Now and then a shooting star, at a different place each time.
+fn meteor(time: f64) -> [f32; 4] {
+    let (slot, at) = ((time / 19.0).floor(), time % 19.0);
+    let rnd = |k: f64| ((slot * 0.754877 + k * 0.569840).fract() * 91.7).fract() as f32;
+    let life = 0.7 + 0.6 * rnd(4.0) as f64;
+    [
+        rnd(1.0) * 1.5 - 0.6,
+        rnd(2.0) * 0.45 + 0.05,
+        if rnd(5.0) < 0.7 { -2.7 + 0.5 * rnd(3.0) } else { -0.8 + 0.5 * rnd(3.0) },
+        if at < life { (at / life) as f32 } else { -1.0 },
+    ]
+}
+
+fn tex(dev: &ID3D11Device, w: u32, h: u32, format: DXGI_FORMAT, mips: bool) -> Result<Tex> {
+    unsafe {
+        let d = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: if mips { 0 } else { 1 },
+            ArraySize: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: if mips { D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32 } else { 0 },
+        };
+        let tex: ID3D11Texture2D = make(|o| dev.CreateTexture2D(&d, None, Some(o)))?;
+        Ok(Tex {
+            rtv: make(|o| dev.CreateRenderTargetView(&tex, None, Some(o)))?,
+            srv: make(|o| dev.CreateShaderResourceView(&tex, None, Some(o)))?,
+            tex,
+            w,
+            h,
+        })
+    }
+}
+
+/// Measures how long the graphics card works on a frame (only with --log).
+struct GpuTimer {
+    slots: Vec<(ID3D11Query, ID3D11Query, ID3D11Query, bool)>,
+    at: usize,
+    sum_ms: f64,
+    count: u32,
+}
+
+impl GpuTimer {
+    fn new(dev: &ID3D11Device) -> Result<GpuTimer> {
+        let q = |k| {
+            make(|o| unsafe { dev.CreateQuery(&D3D11_QUERY_DESC { Query: k, MiscFlags: 0 }, Some(o)) })
+        };
+        let mut slots = vec![];
+        for _ in 0..6 {
+            slots.push((
+                q(D3D11_QUERY_TIMESTAMP_DISJOINT)?,
+                q(D3D11_QUERY_TIMESTAMP)?,
+                q(D3D11_QUERY_TIMESTAMP)?,
+                false,
+            ));
+        }
+        Ok(GpuTimer { slots, at: 0, sum_ms: 0.0, count: 0 })
+    }
+
+    fn begin(&mut self, x: &ID3D11DeviceContext) {
+        let (d, a, b, used) = &self.slots[self.at];
+        unsafe {
+            if *used {
+                let mut dj = D3D11_QUERY_DATA_TIMESTAMP_DISJOINT::default();
+                let (mut ta, mut tb) = (0u64, 0u64);
+                let ok = x.GetData(d, Some(&mut dj as *mut _ as _), size_of_val(&dj) as u32, 0).is_ok()
+                    && x.GetData(a, Some(&mut ta as *mut _ as _), 8, 0).is_ok()
+                    && x.GetData(b, Some(&mut tb as *mut _ as _), 8, 0).is_ok();
+                if ok && !dj.Disjoint.as_bool() && dj.Frequency > 0 && tb > ta {
+                    self.sum_ms += (tb - ta) as f64 * 1000.0 / dj.Frequency as f64;
+                    self.count += 1;
+                }
+            }
+            x.Begin(d);
+            x.End(a);
+        }
+    }
+
+    fn end(&mut self, x: &ID3D11DeviceContext) {
+        let s = &mut self.slots[self.at];
+        unsafe {
+            x.End(&s.2);
+            x.End(&s.0);
+            x.Flush(); // otherwise the end mark waits for the next frame
+        }
+        s.3 = true;
+        self.at = (self.at + 1) % self.slots.len();
+    }
+}
+
+/// Body of the render thread.
+pub fn run(rx: Receiver<Cmd>, mut set: Settings, measure: bool) {
+    let mut gpu: Option<Gpu> = None;
+    let mut timer: Option<GpuTimer> = None;
+    let mut views: Vec<View> = vec![];
+    let mut targets: Vec<Target> = vec![];
+    let mut active = 0u32;
+    let mut dirty = false;
+    let mut failures = 0u32;
+    let mut frame = 0u32;
+    // Start at a varying moment, so it does not look the same after every start.
+    let mut time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.as_secs() % 86400) as f64)
+        .unwrap_or(0.0);
+    let mut last = Instant::now();
+    let mut fade = 0f32; // soft start
+    let mut next = Instant::now();
+    let (mut stat_t, mut stat_n, mut worst) = (Instant::now(), 0u32, 0f64);
+
+    loop {
+        // Nothing to draw: sleep until something changes.
+        let idle = (active == 0 && !dirty) || targets.is_empty();
+        let mut cmd = if idle { rx.recv().ok().or(Some(Cmd::Quit)) } else { rx.try_recv().ok() };
+        while let Some(c) = cmd {
+            match c {
+                Cmd::Quit => return,
+                Cmd::Active(a) => active = a,
+                Cmd::Settings(s) => {
+                    dirty |= s.quality != set.quality;
+                    set = s;
+                }
+                Cmd::Targets(t, done) => {
+                    views.clear();
+                    if let Some(g) = &gpu {
+                        unsafe {
+                            g.ctx.ClearState();
+                            g.ctx.Flush();
+                        }
+                    }
+                    targets = t;
+                    dirty = true;
+                    failures = 0;
+                    let _ = done.send(());
+                }
+            }
+            cmd = rx.try_recv().ok();
+        }
+        if (active == 0 && !dirty) || targets.is_empty() {
+            (stat_t, stat_n, worst) = (Instant::now(), 0, 0.0);
+            continue;
+        }
+
+        let mut step = || -> Result<()> {
+            if gpu.is_none() {
+                let g = Gpu::new()?;
+                timer = if measure { Some(GpuTimer::new(&g.dev)?) } else { None };
+                gpu = Some(g);
+                dirty = true;
+            }
+            let g = gpu.as_ref().unwrap();
+            let first = dirty;
+            if dirty {
+                views.clear();
+                unsafe {
+                    g.ctx.ClearState();
+                    g.ctx.Flush();
+                }
+                for t in &targets {
+                    views.push(g.view(*t, SCALES[set.quality])?);
+                }
+                dirty = false;
+                if active == 0 {
+                    fade = 1.0;
+                }
+            }
+            if let Some(t) = &mut timer {
+                t.begin(&g.ctx);
+            }
+            for (i, v) in views.iter().enumerate() {
+                // The plain sky drifts so slowly that every other frame is enough.
+                let rest = v.stars && set.fps >= 30 && frame % 2 == 1 && meteor(time)[3] < 0.0 && fade >= 1.0;
+                let seen = active & (1 << i) != 0;
+                if (seen && !rest) || first {
+                    // Covered screens get one finished picture, so they are never black
+                    // when the window in front of them goes away.
+                    let k = if seen { fade * fade * (3.0 - 2.0 * fade) } else { 1.0 };
+                    g.draw(v, time, frame, if set.dim { 0.5 * k } else { k })?;
+                }
+            }
+            if let Some(t) = &mut timer {
+                t.end(&g.ctx);
+            }
+            Ok(())
+        };
+        if let Err(e) = step() {
+            // Device lost (driver restart, sleep, ...): drop everything and try again,
+            // more slowly each time, and give up instead of fighting a broken driver.
+            log(&format!("render error: {e}"));
+            views.clear();
+            timer = None;
+            gpu = None;
+            failures += 1;
+            if failures > 5 {
+                log("giving up until the screens change");
+                targets.clear();
+                continue;
+            }
+            std::thread::sleep(Duration::from_secs(2 * failures as u64));
+            continue;
+        }
+
+        let now = Instant::now();
+        let dt = (now - last).as_secs_f64();
+        last = now;
+        fade = (fade + dt.min(0.1) as f32 / 2.5).min(1.0);
+        time += dt.min(0.1); // a pause does not make the picture jump
+        frame = frame.wrapping_add(1);
+        stat_n += 1;
+        if stat_n > 1 {
+            worst = worst.max(dt);
+        }
+        if stat_t.elapsed().as_secs() >= if measure { 4 } else { 10 } {
+            failures = 0;
+            if let Some(t) = &mut timer {
+                log(&format!(
+                    "fps {:.1}, longest frame {:.1} ms, gpu {:.2} ms per frame, quality {}",
+                    stat_n as f64 / stat_t.elapsed().as_secs_f64(),
+                    worst * 1000.0,
+                    t.sum_ms / t.count.max(1) as f64,
+                    set.quality
+                ));
+                (t.sum_ms, t.count) = (0.0, 0);
+            }
+            (stat_t, stat_n, worst) = (now, 0, 0.0);
+        }
+
+        next += Duration::from_secs_f64(1.0 / set.fps as f64);
+        let now = Instant::now();
+        if next > now {
+            std::thread::sleep(next - now);
+        } else {
+            next = now;
+        }
+    }
+}
+
+/// Draws pictures into BMP files, without touching the desktop. With more than one
+/// time the files get a number.
+pub fn shot(path: &str, w: u32, h: u32, index: usize, quality: usize, times: &[f64], stars: bool) -> Result<()> {
+    let g = Gpu::new()?;
+    let v = g.view(Target { hwnd: 0, w, h, stars, look: index, side: -(stars as i32) }, SCALES[quality])?;
+    for (n, time) in times.iter().enumerate() {
+        g.draw(&v, *time, 0, 1.0)?;
+        let name = if times.len() > 1 { path.replace(".bmp", &format!("{n}.bmp")) } else { path.to_string() };
+        save(&g, &v.out, w, h, &name)?;
+    }
+    Ok(())
+}
+
+/// Draws for two seconds at normal speed and logs the time on the graphics card.
+pub fn bench(w: u32, h: u32, index: usize, quality: usize, stars: bool) -> Result<()> {
+    let g = Gpu::new()?;
+    let v = g.view(Target { hwnd: 0, w, h, stars, look: index, side: -(stars as i32) }, SCALES[quality])?;
+    let mut t = GpuTimer::new(&g.dev)?;
+    for n in 0..60 {
+        t.begin(&g.ctx);
+        g.draw(&v, 900.0 + n as f64 / 30.0, n, 1.0)?;
+        t.end(&g.ctx);
+        if n == 10 {
+            (t.sum_ms, t.count) = (0.0, 0); // the first ones still set things up
+        }
+        std::thread::sleep(Duration::from_millis(33));
+    }
+    log(&format!("bench {w} x {h}, stars {stars}: gpu {:.2} ms per frame", t.sum_ms / t.count.max(1) as f64));
+    Ok(())
+}
+
+fn save(g: &Gpu, out: &ID3D11Texture2D, w: u32, h: u32, path: &str) -> Result<()> {
+    unsafe {
+        let d = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_STAGING,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..Default::default()
+        };
+        let st: ID3D11Texture2D = make(|o| g.dev.CreateTexture2D(&d, None, Some(o)))?;
+        g.ctx.CopyResource(&st, out);
+        let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+        g.ctx.Map(&st, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
+        let size = 54 + w * h * 4;
+        let mut o = Vec::with_capacity(size as usize);
+        o.extend(b"BM");
+        for x in [size, 0, 54, 40, w, (h as i32).wrapping_neg() as u32, 1 | 32 << 16, 0, w * h * 4, 0, 0, 0, 0] {
+            o.extend(x.to_le_bytes());
+        }
+        for y in 0..h {
+            let p = (m.pData as *const u8).add((y * m.RowPitch) as usize);
+            for c in std::slice::from_raw_parts(p, w as usize * 4).chunks_exact(4) {
+                o.extend([c[2], c[1], c[0], 255]);
+            }
+        }
+        g.ctx.Unmap(&st, 0);
+        let _ = std::fs::write(path, o);
+    }
+    Ok(())
+}
