@@ -19,7 +19,7 @@ cbuffer C : register(b0)
     float Azimuth;    // camera position around the axis
     float Dim;
     float Gas;        // clock of the gas pattern, one unit = one pattern life
-    float Time;       // seconds, for twinkling
+    float Unused;
     float PixAng;     // reference angle of one pixel
     float BloomAmt;
     float Frame;
@@ -42,6 +42,7 @@ Texture2D T4 : register(t4);
 Texture2D T5 : register(t5);
 SamplerState Lin : register(s0);     // clamp
 SamplerState Aniso : register(s1);   // wrap
+SamplerState Fine : register(s2);    // clamp, for the bent sky
 
 static const float PI = 3.14159265;
 static const float TAU = 6.2831853;
@@ -50,11 +51,11 @@ static const float SPIN = 0.9;
 static const float A2 = SPIN * SPIN;
 static const float UMAX = 0.6825;    // 1 / r just outside the horizon (r = 1.436)
 static const float RIN = 2.3209;     // last stable orbit, further inside the gas falls in
-static const float RMIN = 1.9;       // no light from further inside
+static const float RMIN = 1.5;       // no light from further inside
 static const float ROUT = 22.0;
 static const float LIFE = 110.0;     // how long one gas pattern is used
 static const float LIFE2 = 30.0;     // the same in the fast inner part
-static const float GAIN = 2.7;        // exposure of the disk
+static const float GAIN = 2.55;       // exposure of the disk
 static const float HOT = 5400;       // kelvin. Real disks are far hotter and only blue-white.
 static const float SLOPE = 14.0;  // limit for grazing light
 
@@ -141,12 +142,23 @@ float edge(float xi, float eta)
 
 float orbit(float r) { return 1 / (pow(r, 1.5) + SPIN); }    // turning speed of the gas
 
-// Exact Doppler and gravity shift of the light, for gas on a circular orbit.
-float shift(float r, float xi)
+// How fast the gas falls in, inside the last stable orbit (Mummery and Balbus 2022).
+float infall(float r) { return 0.5359 * pow(max(RIN / r - 1, 0), 1.5); }
+
+// Exact Doppler and gravity shift of the light. Gas on a circular orbit, or falling in from
+// the last stable one with the energy and angular momentum it had there.
+// way = 1 if the light starts outwards, -1 inwards.
+float shift(float r, float xi, float eta, float way)
 {
-    r = max(r, RIN);
     float q = pow(r, -1.5);
-    return sqrt(1 - 3 / r + 2 * SPIN * q) / (1 + SPIN * q) / (1 - orbit(r) * xi);
+    if (r >= RIN) return sqrt(1 - 3 / r + 2 * SPIN * q) / (1 + SPIN * q) / (1 - orbit(r) * xi);
+    const float E = 0.84425, L = 2.09978;
+    float D = r * r - 2 * r + A2;
+    float ut = ((r * r + A2 + 2 * A2 / r) * E - 2 * SPIN * L / r) / D;
+    float up = ((1 - 2 / r) * L + 2 * SPIN * E / r) / D;
+    float k = r * r + A2 - SPIN * xi;
+    float pr = way * sqrt(max(k * k - D * (eta + (xi - SPIN) * (xi - SPIN)), 0)) / D;
+    return 1 / max(ut - xi * up + pr * infall(r), 0.05);
 }
 
 // Light of a glowing body as our eyes see it, for a temperature in kelvin (6500 = white, 1).
@@ -168,7 +180,7 @@ float warmth(float r)
 float3 glow(float T)
 {
     float3 c = planck(T);
-    return c * pow(max(dot(c, float3(0.2126, 0.7152, 0.0722)), 1e-7), -0.43);
+    return c * pow(max(dot(c, float3(0.2126, 0.7152, 0.0722)), 1e-7), -0.47);
 }
 
 // Hot gas shines less at a flat angle.
@@ -277,8 +289,8 @@ Path trace(float2 uv)
                 else if (n == 1) o.hit1 = at;
                 else
                 {
-                    float g = shift(r, c.xi);
-                    float fade = smoothstep(RMIN, RIN, r) * smoothstep(1, 0.6, (r - RIN) / (ROUT - RIN));
+                    float g = shift(r, c.xi, c.eta, -1);
+                    float fade = smoothstep(RMIN, 1.8, r) * smoothstep(1, 0.6, (r - RIN) / (ROUT - RIN));
                     o.late += 0.55 * pow(0.6, n - 2) * fade * limb(r, g, c.eta) * glow(HOT * warmth(r) * g);
                 }
             }
@@ -394,20 +406,21 @@ float pridge(float2 uv, int2 per, int oct, int seed)
 float4 ps_noise(V i) : SV_Target
 {
     float2 uv = i.uv;
-    float2 q = uv + float2(pfbm(uv, int2(6, 5), 5, 0.55, 1), pfbm(uv, int2(6, 5), 5, 0.55, 2)) * float2(0.055, 0.034);
+    float2 q = uv + float2(pfbm(uv, int2(8, 3), 5, 0.55, 1), pfbm(uv, int2(8, 3), 5, 0.55, 2)) * float2(0.022, 0.050);
     q = frac(q + 2);
-    q += float2(pfbm(q, int2(16, 12), 5, 0.55, 3), pfbm(q, int2(16, 12), 5, 0.55, 4)) * float2(0.016, 0.010);
+    q += float2(pfbm(q, int2(22, 7), 5, 0.55, 3), pfbm(q, int2(22, 7), 5, 0.55, 4)) * float2(0.008, 0.022);
     q = frac(q + 2);
 
-    float streams = pfbm(q, int2(4, 13), 8, 0.60, 11);
-    float grooves = pfbm(q, int2(3, 34), 6, 0.62, 12);
-    float clumps = pfbm(q, int2(18, 14), 7, 0.60, 13);
-    float dens = smoothstep(-0.58, 0.66, 0.62 * streams + 0.32 * grooves + 0.34 * clumps);
+    // Only a little drawn out: the orbits turn these lumps into spiral arms by themselves.
+    float streams = pfbm(q, int2(7, 8), 8, 0.62, 11);
+    float grooves = pfbm(q, int2(4, 30), 6, 0.64, 12);
+    float clumps = pfbm(q, int2(26, 14), 7, 0.62, 13);
+    float dens = smoothstep(-0.58, 0.66, 0.66 * streams + 0.30 * grooves + 0.34 * clumps);
 
-    float thread = 0.62 * pridge(q, int2(4, 24), 7, 21) + 0.50 * pridge(q, int2(7, 40), 6, 22);
+    float thread = 0.62 * pridge(q, int2(7, 12), 7, 21) + 0.50 * pridge(q, int2(12, 22), 6, 22);
     thread = smoothstep(0.34, 0.86, thread) * smoothstep(-0.5, 0.5, streams + 0.5 * clumps);
 
-    float dust = smoothstep(0.05, 0.75, 0.7 * pfbm(q, int2(8, 12), 8, 0.62, 31) + 0.45 * pfbm(q, int2(4, 34), 6, 0.6, 32));
+    float dust = smoothstep(0.05, 0.75, 0.7 * pfbm(q, int2(14, 7), 8, 0.62, 31) + 0.45 * pfbm(q, int2(10, 14), 6, 0.6, 32));
     return float4(dens, thread, dust, 1);
 }
 
@@ -546,7 +559,7 @@ void nebula(inout float3 col, float3 d, Cloud c)
     float3 mid = float3(k.y * k.x, k.y * s.x, s.y);
     float3 v = (d - mid) / c.size;
     if (dot(v, v) > 2.4) return;
-    const int STEPS = 34;
+    const int STEPS = 48;
     const float dz = 2.6 / STEPS;
     float3 star = -0.42 * mid;
     float3 sum = 0, T = 1, at = 0;
@@ -555,39 +568,34 @@ void nebula(inout float3 col, float3 d, Cloud c)
     {
         float3 p = v + mid * ((i + 0.5) * dz - 1.3);
         float3 to = p - star;
-        float r2 = dot(to, to), n = dense(p, star, mid, c.seed, 8), shade = 0;
+        float r2 = dot(to, to), n = dense(p, star, mid, c.seed, 7), shade = 0, rim = 0;
         [branch] if (n > 0.004)
+        {
+            shade = dense(p - to * min(0.12, 0.05 / sqrt(r2 + 1e-4)), star, mid, c.seed, 5);
+            rim = saturate(1.6 * (n - shade));               // edge of a dense wall that faces the stars
             [loop] for (int j = 0; j < 3 + (int)Never; j++)
-                shade += dense(star + to * (0.88 - 0.26 * j), star, mid, c.seed, 3);
-        float lit = exp(-1.5 * shade * sqrt(r2)) / (r2 + 0.075);
-        float3 e = c.wall * n * (1 - 0.5 * n) * 6.0 * lit;               // glowing walls
-        e += c.inside * (0.34 * exp(-4.5 * r2) + 2.4 * n * exp(-3.5 * r2)) * lit;    // thin hot gas
-        e += c.rim * n * n * 1.3 * lit;                                  // dust in star light
+                shade += dense(star + to * (0.80 - 0.26 * j), star, mid, c.seed, 3);
+        }
+        float lit = exp(-1.25 * shade * sqrt(r2)) / (r2 + 0.060);
+        float3 e = c.wall * n * (1 - 0.5 * n) * 4.6 * lit;               // glowing walls
+        e += (0.65 * c.wall + 0.35 * c.rim) * rim * 13 * lit;
+        e += c.inside * (0.42 * exp(-5.0 * r2) + 2.2 * n * exp(-3.5 * r2)) * lit;    // thin hot gas
+        e += (0.4 * c.rim + 0.3 * c.inside) * 0.55 * exp(-26 * r2);      // glare of the stars themselves
+        e += c.rim * n * n * 1.0 * lit;                                  // dust in star light
         e += c.wall * n * 0.03;                                          // faint light from outside
         sum += T * e * dz;
         at += T.g * n * p;
         weight += T.g * n;
-        T *= exp(-n * 9 * dz * float3(0.72, 1.0, 1.36));
+        T *= exp(-n * 7 * dz * float3(0.72, 1.0, 1.36));
     }
     // Fine threads and dark knots on the surface that we look at.
     float3 q = at / weight;
     q += 0.10 * fbm3(q * 4 + c.seed, 4);
-    float fine = smoothstep(-0.75, 0.85, fbm(q * 7 + c.seed, 7, 0.68));
-    float thread = ridged(q * 4.5 + c.seed + 13, 7);
-    sum *= (0.40 + 0.95 * fine) * (0.70 + 1.0 * thread * thread);
-    col = col * T + 0.080 * sum;
+    float fine = smoothstep(-0.75, 0.85, fbm(q * 5 + c.seed, 7, 0.52));
+    float thread = ridged(q * 3.2 + c.seed + 13, 6);
+    sum *= (0.58 + 0.72 * fine) * (0.82 + 0.75 * thread * thread);
+    col = col * T + 0.052 * sum;
 }
-
-// Everything in the sky that is not a single star, as an octahedral map.
-float4 ps_sky(V i) : SV_Target
-{
-    float3 d = octDec(i.uv);
-    float3 col = milkyWay(d) + float3(0.0011, 0.0017, 0.0040);
-    [loop] for (int k = 0; k < CLOUDS + (int)Never; k++) nebula(col, d, Clouds[k]);
-    return float4(max(lerp(dot(col, float3(0.25, 0.60, 0.15)), col, 1.08), 0), 1);
-}
-
-// ---------------------------------------------------------------- stars
 
 int cubeFace(float3 d, out float2 q)
 {
@@ -605,19 +613,45 @@ float3 fromFace(float2 q, int face)
     return normalize(float3(q, s));
 }
 
+// Now and then a far galaxy, seen at some angle: a yellow core in a blue-white disk with arms.
+float3 galaxies(float3 d, float N, int seed)
+{
+    float2 q;
+    int face = cubeFace(d, q);
+    float2 c = floor((q * 0.5 + 0.5) * N);
+    float4 h = rnd(int3(c, face), seed), k = rnd(int3(c, face), seed + 1);
+    if (h.x > 0.55) return 0;
+    float3 m = fromFace((c + 0.3 + 0.4 * h.yz) / N * 2 - 1, face), v = d - m;
+    float3 e1 = normalize(cross(m, float3(0.3, 0.9, 0.31))), e2 = cross(m, e1);
+    float size = (0.05 + 0.13 * k.x * k.x * k.x) / N;
+    float2 p = float2(dot(v, e1), dot(v, e2)) / size, t;
+    sincos(k.y * TAU, t.x, t.y);
+    p = float2(t.y * p.x - t.x * p.y, (t.x * p.x + t.y * p.y) / lerp(0.22, 0.95, k.z));
+    float r = length(p);
+    if (r > 6) return 0;
+    float arms = 1 + 0.75 * sin(2 * atan2(p.y, p.x) + (k.w > 0.5 ? 5 : -5) * log(r + 0.15)) * smoothstep(0.4, 1.2, r);
+    float3 col = float3(1.0, 0.80, 0.58) * 1.6 * exp(-r * 3.2) + float3(0.66, 0.78, 1.0) * 0.34 * arms * exp(-r * 1.25);
+    return 0.16 * (0.30 + 0.70 * h.w) * col;
+}
+
+// Everything in the sky that is not a single star, as an octahedral map.
+float4 ps_sky(V i) : SV_Target
+{
+    float3 d = octDec(i.uv);
+    float3 col = milkyWay(d) + float3(0.0011, 0.0017, 0.0040);
+    float veil = exp(-30 * dot(col, float3(0.3, 0.5, 0.2)));
+    col += veil * (galaxies(d, 9, 201) + 0.7 * galaxies(d, 26, 211));
+    [loop] for (int k = 0; k < CLOUDS + (int)Never; k++) nebula(col, d, Clouds[k]);
+    return float4(max(lerp(dot(col, float3(0.25, 0.60, 0.15)), col, 1.08), 0), 1);
+}
+
+// ---------------------------------------------------------------- stars
+
 // Colors of real star surfaces from 3000 to 25000 kelvin.
 float3 starColor(float h)
 {
     float3 c = planck(3000 * pow(8.3, h));
     return c / max(c.r, max(c.g, c.b));
-}
-
-float twinkle(float h)
-{
-    // Whole numbers of waves per 7200 seconds, because the clock starts over then.
-    float2 f = floor(float2(1.1 + 2.3 * h, 0.7 + 1.3 * frac(h * 7.7)) * 1146) * (TAU / 7200);
-    float2 s = sin(Time * f + h * float2(251, 97));
-    return 1 + 0.12 * s.x * s.y;    // almost none: there is no air in space
 }
 
 // One possible star per cell of a grid on a cube face. q = place on that face, toX and toY turn
@@ -629,16 +663,17 @@ float3 starLayer(float3 d, float2 q, int face, float N, int seed, float density,
     float2 c = floor((q * 0.5 + 0.5) * N);
     float4 h = rnd(int3(c, face), seed);
     float3 col = 0;
+    density = min(density, 0.62);       // fuller, and one would see the grid
     [branch] if (h.x < density)
     {
-        float3 dv = d - fromFace((c + 0.25 + 0.5 * h.yz) / N * 2 - 1, face);
+        float3 dv = d - fromFace((c + 0.10 + 0.8 * h.yz) / N * 2 - 1, face);
         float mag = 1 - h.x / density;
         float m2 = mag * mag, m8 = m2 * m2 * m2 * m2;
         float s = (0.56 + 0.55 * m8) * fine;
         float2 p = float2(dot(dv, toX), dot(dv, toY)) / s;
         float fade = saturate(2 - s * foot * N * 5);         // too close together: let them vanish
         float I = bright * (0.10 + 0.35 * m2 + 2.3 * m8 * m2 * m2) * gain;
-        col = starColor(h.w) * I * fade * twinkle(h.y) * exp(-dot(p, p));
+        col = starColor(h.w) * I * fade * exp(-dot(p, p));
     }
     return col;
 }
@@ -660,15 +695,14 @@ float3 heroStars(float3 d, float2 q, int face, float3 dx, float3 dy, float xx, f
     if (r > 110) return 0;
     float mag = 1 - h.x / 0.60;
     float size = 0.40 + 0.95 * mag * mag;
-    float tw = twinkle(h.y);
     float core = exp(-r * r / (2.4 * size));
     float halo = 0.050 / (1 + pow(r / (3.2 * size), 2.1));
     float2 k = abs(p);
-    float len = 17 * size * (0.8 + 0.2 * tw);
+    float len = 17 * size;
     float rays = exp(-k.y * k.y * 0.9) * exp(-k.x / len) + exp(-k.x * k.x * 0.9) * exp(-k.y / len);
     rays *= 1 - smoothstep(1.35, 1.9, stretch);    // bent rays look like hooks
     float3 col = starColor(h.w);
-    return (lerp(col, 1, 0.5) * 3.4 * core + col * (halo + 0.26 * rays)) * size * tw * calm * smoothstep(110, 60, r);
+    return (lerp(col, 1, 0.5) * 3.4 * core + col * (halo + 0.26 * rays)) * size * calm * smoothstep(110, 60, r);
 }
 
 // e = direction of the light far away, ex and ey = its change to the next pixels, far = 0 right
@@ -687,20 +721,33 @@ float3 skyLight(float3 e, float3 ex, float3 ey, float far)
     float big = sqrt(mid + dif), small = sqrt(max(det / (mid + dif), 1e-18));
     float stretch = big / small;
 
-    float lod = log2(big / 0.0009) + log2(clamp(stretch * 0.4, 1, 6));
-    float3 col = T4.SampleLevel(Lin, octEnc(d), max(lod, 0)).rgb;
+    // Next to the hole a pixel sees a long thin piece of the sky. The map folds at some places
+    // behind the camera, so take the smaller step of both sides.
+    float2 at = octEnc(d), g1 = octEnc(d + dx) - at, g2 = at - octEnc(d - dx);
+    float2 gx = dot(g1, g1) < dot(g2, g2) ? g1 : g2;
+    g1 = octEnc(d + dy) - at; g2 = at - octEnc(d - dy);
+    float2 gy = dot(g1, g1) < dot(g2, g2) ? g1 : g2;
+    float3 col = T4.SampleGrad(Fine, at, gx, gy).rgb;
 
     // More and more faint stars where the milky way is bright.
     float3 wide = T4.SampleLevel(Lin, octEnc(d), 6).rgb;
     float rich = saturate(dot(0.6 * col + 0.4 * wide, float3(0.3, 0.5, 0.2)) * 16);
+    float nest = 0;
+    [unroll] for (int k = 0; k < CLOUDS; k++)
+    {
+        float2 si, co;
+        sincos(radians(float2(Clouds[k].lon, Clouds[k].lat)), si, co);
+        float3 v = (d - float3(co.y * co.x, co.y * si.x, si.y)) / Clouds[k].size;
+        nest += exp(-dot(v, v) * 5);
+    }
     float2 q;
     int face = cubeFace(d, q);
     float3 toX = (yy * dx - xy * dy) / det, toY = (xx * dy - xy * dx) / det;
     float fine = max(Res.x / 2560, 1);
     float gain = clamp(PixAng * PixAng / (fine * fine * sqrt(det)), 0, 5);
     float3 st = starLayer(d, q, face, 19, 1, 0.55, 1.70, big, toX, toY, gain, fine);
-    st += starLayer(d, q, face, 58, 2, 0.22 + 0.40 * rich, 0.62, big, toX, toY, gain, fine);
-    st += starLayer(d, q, face, 140, 3, 0.12 + 0.60 * rich, 0.30, big, toX, toY, gain, fine);
+    st += starLayer(d, q, face, 58, 2, 0.22 + 0.30 * rich + 0.45 * nest, 0.62 * (1 + 0.5 * nest), big, toX, toY, gain, fine);
+    st += starLayer(d, q, face, 140, 3, 0.12 + 0.50 * rich + 0.35 * nest, 0.30 * (1 + 0.5 * nest), big, toX, toY, gain, fine);
     st += starLayer(d, q, face, 300, 4, 0.06 + 0.80 * rich, 0.150, big, toX, toY, gain, fine);
     st += starLayer(d, q, face, 540, 5, 0.02 + 0.95 * rich, 0.080, big, toX, toY, gain, fine);
     st *= 1 - smoothstep(8, 22, stretch);
@@ -759,17 +806,17 @@ float flares(float r, float phi)
 }
 
 // Light (rgb) and opacity (a) of the gas. z = height above the middle, -1..1.
-// xi, eta: see launch.
-float4 gasLook(float r, float3 n, float hot, float z, float xi, float eta)
+// xi, eta: see launch, way: see shift.
+float4 gasLook(float r, float3 n, float hot, float z, float xi, float eta, float way)
 {
     float y = saturate((r - RIN) / (ROUT - RIN));
-    float inner = smoothstep(RMIN, RIN * 1.04, r);
+    float inner = smoothstep(RMIN, 1.75, r) / (1 + 12 * infall(r));    // falling gas is thin
     float outer = smoothstep(1.0, 0.15, y + 0.38 * (0.45 - n.x)) * smoothstep(0.97, 0.70, y);
-    float g = shift(r, xi);
+    float g = shift(r, xi, eta, way);
     float T = HOT * warmth(r) * g * (0.90 + 0.14 * n.x + 0.24 * n.y + 0.22 * hot - 0.08 * z * z);
     float much = (0.16 + 0.84 * n.x + 1.1 * n.y) * (1 - 0.6 * n.z) + 1.2 * hot;
     float3 c = GAIN * glow(T) * much * limb(r, g, eta) * inner;
-    return float4(c, inner * sqrt(outer) * (0.50 + 0.95 * n.x + 0.6 * n.z + hot));
+    return float4(c, inner * sqrt(outer) * (0.55 + 0.95 * n.x + 0.6 * n.z + hot));
 }
 
 // The disk seen directly: a sharp layer in the middle, wrapped in thin glowing haze
@@ -785,7 +832,7 @@ float4 frontDisk(float4 h, float2 hx, float2 hy, float xi, float eta)
     dphi -= round(dphi);
     float2 slope = (h.zw * 2 - 1) * SLOPE;
     float path = min(length(float3(slope, 1)), 8);
-    float hot = flares(r0, phi0);
+    float hot = flares(r0, phi0), way = slope.x < 0 ? -1 : 1;
 
     float H = 0.045 * r0;
     const int N = 6;                // steps from the top down to the middle
@@ -798,13 +845,13 @@ float4 frontDisk(float4 h, float2 hx, float2 hy, float xi, float eta)
         float r = clamp(r0 + slope.x * z * H, RMIN, ROUT);
         float phi = phi0 + slope.y * z * H / (r0 * TAU);
         float3 n = gasAt(r, phi, dr, dphi, blur);
-        float4 s = gasLook(r, n, hot, z, xi, eta);
+        float4 s = gasLook(r, n, hot, z, xi, eta, way);
         float op = 1 - exp(-0.55 * s.a * n.x * exp(-3.5 * z * z) * path / N);
         col += T * op * s.rgb * 0.9;
         T *= 1 - op;
     }
     float3 n = gasAt(r0, phi0, dr, dphi, 0);
-    float4 s = gasLook(r0, n, hot, 0, xi, eta);
+    float4 s = gasLook(r0, n, hot, 0, xi, eta, way);
     float op = 1 - exp(-3.0 * s.a * min(path, 2.5));
     col += T * op * s.rgb;
     T *= 1 - op;
@@ -815,9 +862,24 @@ float4 frontDisk(float4 h, float2 hx, float2 hy, float xi, float eta)
 float4 backDisk(float r, float phi, float2 dr, float2 dphi, float xi, float eta)
 {
     float3 n = gasAt(r, phi, dr, dphi, 0);
-    float4 s = gasLook(r, n, flares(r, phi), 0, xi, eta);
+    float4 s = gasLook(r, n, flares(r, phi), 0, xi, eta, -1);
     float op = 1 - exp(-2.2 * s.a);
     return float4(s.rgb * op, op);
+}
+
+// Change from this pixel to the next one, read from the neighbors. ddx and ddy must not be used
+// for this: the compiler moves them into branches that a neighbor may skip, and then they are
+// random and show up as bright dots.
+float2 toNext(Texture2D t, int3 p, int3 o, float2 here)
+{
+    float2 a = t.Load(p + o).xy, b = t.Load(p - o).xy;
+    return a.x > 0 ? a - here : b.x > 0 ? here - b : 0;
+}
+
+float3 turnToNext(int3 p, int3 o, float3 here)
+{
+    float2 a = T0.Load(p + o).xy, b = T0.Load(p - o).xy;
+    return a.x > 0 ? octDec(a) - here : b.x > 0 ? here - octDec(b) : 0;
 }
 
 float4 ps_scene(V i) : SV_Target
@@ -830,8 +892,11 @@ float4 ps_scene(V i) : SV_Target
     bool hole = Lens > 0;
     bool open = !hole || exit.x >= 0;
     float3 e = hole ? octDec(max(exit, 0)) : d;
-    float3 ex = ddx(e), ey = ddy(e);
-    float2 ax = ddx(h0.xy), ay = ddy(h0.xy), bx = ddx(h1.xy), by = ddy(h1.xy);
+    const int3 X = int3(1, 0, 0), Y = int3(0, 1, 0);
+    float3 ex = ddx(d), ey = ddy(d);
+    if (hole) { ex = turnToNext(p, X, e); ey = turnToNext(p, Y, e); }
+    float2 ax = toNext(T1, p, X, h0.xy), ay = toNext(T1, p, Y, h0.xy);
+    float2 bx = toNext(T2, p, X, h1.xy), by = toNext(T2, p, Y, h1.xy);
 
     float3 col = 0;
     float T = 1, far = 1;

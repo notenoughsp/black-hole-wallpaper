@@ -42,6 +42,7 @@ const MSG_REMOTE: u32 = WM_APP + 2; // wparam: 0 quit, 1 pause, 2 resume
 
 const ID_PAUSE: usize = 1;
 const ID_DIM: usize = 2;
+const ID_METEORS: usize = 40;
 const ID_AUTOSTART: usize = 3;
 const ID_QUIT: usize = 4;
 const ID_QUALITY: usize = 10;
@@ -96,7 +97,7 @@ pub fn log(s: &str) {
 
 fn load_settings() -> (Settings, Modes) {
     let mut modes: Modes = [HOLE; 8];
-    let mut s = Settings { quality: 1, fps: 30, dim: false };
+    let mut s = Settings { quality: 1, fps: 30, dim: false, meteors: false };
     for l in std::fs::read_to_string(exe_dir().join("settings.ini")).unwrap_or_default().lines() {
         let Some((k, v)) = l.split_once('=') else { continue };
         if k.trim() == "screens" {
@@ -110,6 +111,7 @@ fn load_settings() -> (Settings, Modes) {
             "quality" => s.quality = (v as usize).min(2),
             "fps" if v > 0 => s.fps = v.clamp(5, 144),
             "dim" => s.dim = v != 0,
+            "meteors" => s.meteors = v != 0,
             _ => {}
         }
     }
@@ -118,7 +120,7 @@ fn load_settings() -> (Settings, Modes) {
 
 fn save_settings(s: &Settings, modes: &Modes) {
     let screens = modes.map(|m| MODE_KEYS[m]).join(",");
-    let t = format!("quality={}\nfps={}\ndim={}\nscreens={screens}\n", s.quality, s.fps, s.dim as u32);
+    let t = format!("quality={}\nfps={}\ndim={}\nmeteors={}\nscreens={screens}\n", s.quality, s.fps, s.dim as u32, s.meteors as u32);
     let _ = std::fs::write(exe_dir().join("settings.ini"), t);
 }
 
@@ -289,6 +291,7 @@ impl App {
         match id {
             ID_PAUSE => self.set_paused(!self.paused),
             ID_DIM => self.set.dim = !self.set.dim,
+            ID_METEORS => self.set.meteors = !self.set.meteors,
             ID_AUTOSTART => set_autostart(!autostart()),
             _ if (ID_QUALITY..ID_QUALITY + 3).contains(&id) => self.set.quality = id - ID_QUALITY,
             _ if (ID_SCREEN..ID_SCREEN + 24).contains(&id) => {
@@ -347,6 +350,7 @@ fn show_menu(main: HWND) -> usize {
         let _ = AppendMenuW(m, MF_POPUP, f.0 as usize, w!("Frame rate"));
         let _ = AppendMenuW(m, MF_POPUP, sc.0 as usize, w!("Screens"));
         item(m, ID_DIM, "Dim", set.dim);
+        item(m, ID_METEORS, "Shooting stars", set.meteors);
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
         item(m, ID_AUTOSTART, "Start with Windows", autostart());
         item(m, ID_QUIT, "Quit", false);

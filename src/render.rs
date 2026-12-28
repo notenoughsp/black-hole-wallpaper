@@ -24,6 +24,7 @@ pub struct Settings {
     pub quality: usize, // index into SCALES
     pub fps: u32,
     pub dim: bool,
+    pub meteors: bool, // shooting stars on screens without a hole
 }
 
 pub const SCALES: [f32; 3] = [0.5, 0.75, 1.0];
@@ -62,7 +63,7 @@ struct Consts {
     azimuth: f32,
     dim: f32,
     gas: f32,
-    time: f32,
+    unused: f32,
     pix_ang: f32,
     bloom: f32,
     frame: f32,
@@ -97,7 +98,7 @@ struct Gpu {
     up: ID3D11PixelShader,
     fin: ID3D11PixelShader,
     cb: ID3D11Buffer,
-    samplers: [Option<ID3D11SamplerState>; 2],
+    samplers: [Option<ID3D11SamplerState>; 3],
     add: ID3D11BlendState,
     noise: Tex,
     sky: Tex,
@@ -190,6 +191,7 @@ impl Gpu {
                 samplers: [
                     Some(sampler(D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_TEXTURE_ADDRESS_CLAMP, 1)?),
                     Some(sampler(D3D11_FILTER_ANISOTROPIC, D3D11_TEXTURE_ADDRESS_WRAP, 6)?),
+                    Some(sampler(D3D11_FILTER_ANISOTROPIC, D3D11_TEXTURE_ADDRESS_CLAMP, 16)?),
                 ],
                 add: make(|o| dev.CreateBlendState(&blend, Some(o)))?,
                 noise: tex(&dev, 4096, 1024, DXGI_FORMAT_R8G8B8A8_UNORM, true)?,
@@ -316,7 +318,7 @@ impl Gpu {
                 roll: roll.to_radians(),
                 // Stars keep their size on very fine screens.
                 pix_ang: 2.0 * tan_x / (sw as f32).min(2560.0),
-                bloom: if t.stars { 0.045 } else { 0.080 },
+                bloom: if t.stars { 0.045 } else { 0.058 },
                 sky_gain: if t.stars { 1.0 } else { 0.40 }, // the hole is the main thing
                 cam_r: 48.0,
                 ..Default::default()
@@ -358,7 +360,7 @@ impl Gpu {
         }
     }
 
-    fn draw(&self, v: &View, time: f64, frame: u32, bright: f32) -> Result<()> {
+    fn draw(&self, v: &View, time: f64, frame: u32, bright: f32, meteors: bool) -> Result<()> {
         // One trip of the camera around the hole takes an hour. The gas pattern is
         // carried along by the orbits; two copies fade into each other so that the
         // shear never winds it up completely.
@@ -380,8 +382,7 @@ impl Gpu {
         c.flares = [flare(0.0), flare(1.0), flare(2.0)];
         c.frame = (frame % 64) as f32;
         c.dim = bright;
-        c.time = (time % 7200.0) as f32;
-        c.meteor = meteor(time);
+        c.meteor = if meteors { meteor(time) } else { [-1.0; 4] };
 
         let s = &v.scene;
         self.pass(
@@ -596,13 +597,13 @@ pub fn run(rx: Receiver<Cmd>, mut set: Settings, measure: bool) {
             }
             for (i, v) in views.iter().enumerate() {
                 // The plain sky drifts so slowly that every other frame is enough.
-                let rest = v.stars && set.fps >= 30 && frame % 2 == 1 && meteor(time)[3] < 0.0 && fade >= 1.0;
+                let rest = v.stars && set.fps >= 30 && frame % 2 == 1 && !(set.meteors && meteor(time)[3] >= 0.0) && fade >= 1.0;
                 let seen = active & (1 << i) != 0;
                 if (seen && !rest) || first {
                     // Covered screens get one finished picture, so they are never black
                     // when the window in front of them goes away.
                     let k = if seen { fade * fade * (3.0 - 2.0 * fade) } else { 1.0 };
-                    g.draw(v, time, frame, if set.dim { 0.5 * k } else { k })?;
+                    g.draw(v, time, frame, if set.dim { 0.5 * k } else { k }, set.meteors)?;
                 }
             }
             if let Some(t) = &mut timer {
@@ -668,7 +669,7 @@ pub fn shot(path: &str, w: u32, h: u32, index: usize, quality: usize, times: &[f
     let g = Gpu::new()?;
     let v = g.view(Target { hwnd: 0, w, h, stars, look: index, side: -(stars as i32) }, SCALES[quality])?;
     for (n, time) in times.iter().enumerate() {
-        g.draw(&v, *time, 0, 1.0)?;
+        g.draw(&v, *time, 0, 1.0, false)?;
         let name = if times.len() > 1 { path.replace(".bmp", &format!("{n}.bmp")) } else { path.to_string() };
         save(&g, &v.out, w, h, &name)?;
     }
@@ -682,7 +683,7 @@ pub fn bench(w: u32, h: u32, index: usize, quality: usize, stars: bool) -> Resul
     let mut t = GpuTimer::new(&g.dev)?;
     for n in 0..60 {
         t.begin(&g.ctx);
-        g.draw(&v, 900.0 + n as f64 / 30.0, n, 1.0)?;
+        g.draw(&v, 900.0 + n as f64 / 30.0, n, 1.0, false)?;
         t.end(&g.ctx);
         if n == 10 {
             (t.sum_ms, t.count) = (0.0, 0); // the first ones still set things up
@@ -781,8 +782,26 @@ mod tests {
     }
 
     #[test]
+    fn no_pixel_misses_the_disk() {
+        let (w, h) = (2560u32, 1440u32);
+        let g = Gpu::new().unwrap();
+        let v = g.view(Target { hwnd: 0, w, h, stars: false, look: 0, side: 0 }, 1.0).unwrap();
+        let hits = read(&g, &v.maps[1], DXGI_FORMAT_R16G16B16A16_UNORM, 8);
+        let r = |x: u32, y: u32| {
+            let i = (y * w + x) as usize * 8;
+            u16::from_le_bytes([hits[i], hits[i + 1]]) as i32
+        };
+        // A single pixel that differs a lot from both sides, while these agree with each other
+        let odd = (1..h - 1).flat_map(|y| (1..w - 1).map(move |x| (x, y))).filter(|&(x, y)| {
+            let (a, b, c) = (r(x - 1, y), r(x, y), r(x + 1, y));
+            a > 0 && c > 0 && (a - c).abs() < 2000 && (b - (a + c) / 2).abs() > 2000
+        });
+        assert_eq!(odd.count(), 0, "pixels with a wrong place on the disk");
+    }
+
+    #[test]
     fn light_paths_match_an_independent_solution() {
-        const RMIN: f64 = 1.9;
+        const RMIN: f64 = 1.5;
         const ROUT: f64 = 22.0;
         let (w, h) = (320u32, 180u32);
         let g = Gpu::new().unwrap();
