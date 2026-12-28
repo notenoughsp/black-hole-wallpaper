@@ -1,6 +1,7 @@
 //! Direct3D 11 renderer. Runs on its own thread so a slow or lost graphics device can
 //! never block the window thread (and with it the desktop).
 
+use std::cell::{Cell, RefCell};
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::time::{Duration, Instant};
 
@@ -63,7 +64,7 @@ struct Consts {
     azimuth: f32,
     dim: f32,
     gas: f32,
-    unused: f32,
+    step: f32,
     pix_ang: f32,
     bloom: f32,
     frame: f32,
@@ -73,10 +74,27 @@ struct Consts {
     never: f32,
     yaw: f32,
     gas2: f32,
-    pad: f32,
+    mix: f32,
     meteor: [f32; 4],
     flares: [[f32; 4]; 3],
 }
+
+const KEY: f64 = 12.0; // seconds from one solved camera position to the next
+
+/// The camera floats slowly up and down, tilts a little and changes its distance. Every screen
+/// has its own view of the hole: angle from the axis, roll, distance.
+fn camera(look: usize, time: f64) -> [f32; 3] {
+    let k = (look % 3) as f64;
+    let wave = |seconds: f64, start: f64| (time / seconds * std::f64::consts::TAU + start).sin() as f32;
+    [
+        (80.0 + 5.0 * wave(2820.0, 1.1 + 2.1 * k)).to_radians(),
+        ([-9.0f32, 11.0, 5.0][look % 3] + 3.0 * wave(4060.0, 0.7 * k)).to_radians(),
+        48.0 + 4.0 * wave(3500.0, 2.0 + k),
+    ]
+}
+
+const WRAP: D3D11_TEXTURE_ADDRESS_MODE = D3D11_TEXTURE_ADDRESS_WRAP;
+const CLAMP: D3D11_TEXTURE_ADDRESS_MODE = D3D11_TEXTURE_ADDRESS_CLAMP;
 
 struct Tex {
     tex: ID3D11Texture2D,
@@ -86,25 +104,42 @@ struct Tex {
     h: u32,
 }
 
-const SKY: u32 = 4096;
+const SKY: u32 = 8192;
+const NOISE: (u32, u32) = (4096, 1024); // gas pattern: around the disk, outwards
+const GAS: (u32, u32) = (4096, 1536); // the same for the gas of the moment
+const STIR: u32 = 64; // passes, an even number
 
 struct Gpu {
     dev: ID3D11Device,
     ctx: ID3D11DeviceContext,
     vs: ID3D11VertexShader,
     bake: ID3D11PixelShader,
+    gas: ID3D11PixelShader,
+    light: ID3D11PixelShader,
     scene: ID3D11PixelShader,
     down: ID3D11PixelShader,
     up: ID3D11PixelShader,
     fin: ID3D11PixelShader,
     cb: ID3D11Buffer,
-    samplers: [Option<ID3D11SamplerState>; 3],
+    samplers: [Option<ID3D11SamplerState>; 4],
     add: ID3D11BlendState,
     noise: Tex,
-    sky: Tex,
+    gas_map: Tex,
+    light_map: Tex,
+    gas_time: Cell<f64>, // moment that the two maps show
+    sky: Option<ID3D11ShaderResourceView>,
+    clip: ID3D11RasterizerState,
+}
+
+/// Solved light paths for the camera position of one moment, n * KEY seconds.
+struct Key {
+    n: i64,
+    rows: u32, // so many are done
+    maps: Vec<Tex>,
 }
 
 struct View {
+    look: usize,
     stars: bool,
     w: u32,
     h: u32,
@@ -112,7 +147,7 @@ struct View {
     swap: Option<IDXGISwapChain1>,
     out: ID3D11Texture2D,
     out_rtv: ID3D11RenderTargetView,
-    maps: Vec<Tex>, // solved light paths, empty for a plain sky
+    keys: RefCell<Vec<Key>>, // the last, the next and the one after that, empty for a plain sky
     scene: Tex,
     bloom: Vec<Tex>,
 }
@@ -141,13 +176,13 @@ impl Gpu {
             )?;
             let (dev, ctx): (ID3D11Device, ID3D11DeviceContext) = (dev.unwrap(), ctx.unwrap());
             let ps = |b: &[u8]| make(|o| dev.CreatePixelShader(b, None, Some(o)));
-            let sampler = |filter, mode, aniso| {
+            let sampler = |filter, mode, mode_v, aniso| {
                 make(|o| {
                     dev.CreateSamplerState(
                         &D3D11_SAMPLER_DESC {
                             Filter: filter,
                             AddressU: mode,
-                            AddressV: mode,
+                            AddressV: mode_v,
                             AddressW: mode,
                             MaxAnisotropy: aniso,
                             ComparisonFunc: D3D11_COMPARISON_NEVER,
@@ -169,9 +204,11 @@ impl Gpu {
                 BlendOpAlpha: D3D11_BLEND_OP_ADD,
                 RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
             };
-            let g = Gpu {
+            let mut g = Gpu {
                 vs: make(|o| dev.CreateVertexShader(cso!("vs_full"), None, Some(o)))?,
                 bake: ps(cso!("ps_bake"))?,
+                gas: ps(cso!("ps_gas"))?,
+                light: ps(cso!("ps_light"))?,
                 scene: ps(cso!("ps_scene"))?,
                 down: ps(cso!("ps_down"))?,
                 up: ps(cso!("ps_up"))?,
@@ -189,42 +226,54 @@ impl Gpu {
                     )
                 })?,
                 samplers: [
-                    Some(sampler(D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_TEXTURE_ADDRESS_CLAMP, 1)?),
-                    Some(sampler(D3D11_FILTER_ANISOTROPIC, D3D11_TEXTURE_ADDRESS_WRAP, 6)?),
-                    Some(sampler(D3D11_FILTER_ANISOTROPIC, D3D11_TEXTURE_ADDRESS_CLAMP, 16)?),
+                    Some(sampler(D3D11_FILTER_MIN_MAG_MIP_LINEAR, CLAMP, CLAMP, 1)?),
+                    Some(sampler(D3D11_FILTER_ANISOTROPIC, WRAP, WRAP, 6)?),
+                    Some(sampler(D3D11_FILTER_ANISOTROPIC, CLAMP, CLAMP, 16)?),
+                    Some(sampler(D3D11_FILTER_ANISOTROPIC, WRAP, CLAMP, 5)?),
                 ],
                 add: make(|o| dev.CreateBlendState(&blend, Some(o)))?,
-                noise: tex(&dev, 4096, 1024, DXGI_FORMAT_R8G8B8A8_UNORM, true)?,
-                sky: tex(&dev, SKY, SKY, DXGI_FORMAT_R11G11B10_FLOAT, true)?,
+                noise: tex(&dev, NOISE.0, NOISE.1, DXGI_FORMAT_R8G8B8A8_UNORM, true)?,
+                gas_map: tex(&dev, GAS.0, GAS.1, DXGI_FORMAT_R8G8B8A8_UNORM, true)?,
+                light_map: tex(&dev, GAS.0 / 2, GAS.1 / 2, DXGI_FORMAT_R16G16_FLOAT, false)?,
+                gas_time: Cell::new(f64::NAN),
+                sky: None,
+                clip: make(|o| {
+                    dev.CreateRasterizerState(
+                        &D3D11_RASTERIZER_DESC {
+                            FillMode: D3D11_FILL_SOLID,
+                            CullMode: D3D11_CULL_NONE,
+                            DepthClipEnable: true.into(),
+                            ScissorEnable: true.into(),
+                            ..Default::default()
+                        },
+                        Some(o),
+                    )
+                })?,
                 dev,
                 ctx,
             };
-            let ps_noise = make(|o| g.dev.CreatePixelShader(cso!("ps_noise"), None, Some(o)))?;
-            let ps_sky = make(|o| g.dev.CreatePixelShader(cso!("ps_sky"), None, Some(o)))?;
-            let c = Consts::default();
-            g.pass(&ps_noise, &[&g.noise.rtv], (g.noise.w, g.noise.h), &[], &c, false);
-            g.ctx.GenerateMips(&g.noise.srv);
-            // The sky is a lot of work once: hand it to the card in small strips.
-            let strips = make(|o| {
-                g.dev.CreateRasterizerState(
-                    &D3D11_RASTERIZER_DESC {
-                        FillMode: D3D11_FILL_SOLID,
-                        CullMode: D3D11_CULL_NONE,
-                        DepthClipEnable: true.into(),
-                        ScissorEnable: true.into(),
-                        ..Default::default()
-                    },
-                    Some(o),
-                )
-            })?;
-            g.ctx.RSSetState(&strips);
-            for y in (0..SKY as i32).step_by(256) {
-                g.ctx.RSSetScissorRects(Some(&[RECT { left: 0, top: y, right: SKY as i32, bottom: y + 256 }]));
-                g.pass(&ps_sky, &[&g.sky.rtv], (SKY, SKY), &[], &c, false);
-                g.ctx.Flush();
+            let maker = g.dev.clone();
+            let once = |b: &[u8]| make(|o| maker.CreatePixelShader(b, None, Some(o)));
+            let ps_noise = once(cso!("ps_noise"))?;
+            let mut c = Consts::default();
+            // Stir the gas, see ps_stir.
+            let (ps_flow, ps_lumps) = (once(cso!("ps_flow"))?, once(cso!("ps_lumps"))?);
+            let ps_stir = once(cso!("ps_stir"))?;
+            let flow = tex(&g.dev, 1024, 256, DXGI_FORMAT_R16G16B16A16_FLOAT, false)?;
+            let pot = |mips| tex(&g.dev, NOISE.0, NOISE.1, DXGI_FORMAT_R16G16B16A16_UNORM, mips);
+            let (lumps, a, b) = (pot(false)?, pot(true)?, pot(true)?);
+            g.pass(&ps_flow, &[&flow.rtv], (flow.w, flow.h), &[], &c, false);
+            g.pass(&ps_lumps, &[&lumps.rtv], NOISE, &[], &c, false);
+            for n in 0..STIR {
+                let (from, to) = if n % 2 == 0 { (&a, &b) } else { (&b, &a) };
+                let from = if n == 0 { &lumps } else { from };
+                c.step = n as f32;
+                g.pass(&ps_stir, &[&to.rtv], NOISE, &[Some(&from.srv), Some(&flow.srv), Some(&lumps.srv)], &c, false);
             }
-            g.ctx.RSSetState(None);
-            g.ctx.GenerateMips(&g.sky.srv);
+            g.ctx.GenerateMips(&a.srv);
+            g.pass(&ps_noise, &[&g.noise.rtv], NOISE, &[Some(&a.srv)], &c, false);
+            g.ctx.GenerateMips(&g.noise.srv);
+            g.sky = Some(g.bake_sky(&once(cso!("ps_sky"))?, &once(cso!("ps_half"))?, &once(cso!("ps_pack"))?)?);
             Ok(g)
         }
     }
@@ -238,9 +287,27 @@ impl Gpu {
         c: &Consts,
         add: bool,
     ) {
+        self.pass_at(ps, rtvs, [0.0, 0.0, size.0 as f32, size.1 as f32], None, srvs, c, add);
+    }
+
+    /// The same for a part of the target: at = left, top, width and height of the whole picture,
+    /// only what is inside of clip gets drawn.
+    #[allow(clippy::too_many_arguments)]
+    fn pass_at(
+        &self,
+        ps: &ID3D11PixelShader,
+        rtvs: &[&ID3D11RenderTargetView],
+        at: [f32; 4],
+        clip: Option<RECT>,
+        srvs: &[Option<&ID3D11ShaderResourceView>],
+        c: &Consts,
+        add: bool,
+    ) {
         unsafe {
             let x = &self.ctx;
-            x.PSSetShaderResources(0, Some(&[None, None, None, None, None, None]));
+            x.RSSetState(clip.map(|_| &self.clip));
+            x.RSSetScissorRects(clip.as_ref().map(std::slice::from_ref));
+            x.PSSetShaderResources(0, Some(&[const { None }; 12]));
             let r: Vec<_> = rtvs.iter().map(|r| Some((*r).clone())).collect();
             x.OMSetRenderTargets(Some(&r), None);
             if add {
@@ -249,10 +316,12 @@ impl Gpu {
                 x.OMSetBlendState(None, None, u32::MAX);
             }
             x.RSSetViewports(Some(&[D3D11_VIEWPORT {
-                Width: size.0 as f32,
-                Height: size.1 as f32,
+                TopLeftX: at[0],
+                TopLeftY: at[1],
+                Width: at[2],
+                Height: at[3],
+                MinDepth: 0.0,
                 MaxDepth: 1.0,
-                ..Default::default()
             }]));
             x.UpdateSubresource(&self.cb, 0, None, c as *const _ as _, 0, 0);
             x.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -266,6 +335,82 @@ impl Gpu {
             }
             x.Draw(3, 0);
         }
+    }
+
+    /// Waits until the graphics card has done everything so far.
+    fn wait(&self) -> Result<()> {
+        unsafe {
+            let q = make(|o| self.dev.CreateQuery(&D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 }, Some(o)))?;
+            self.ctx.End(&q);
+            let mut done = 0u32;
+            while done == 0 {
+                self.ctx.GetData(&q, Some(&mut done as *mut _ as _), 4, 0)?;
+                if done == 0 {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Does a long job in pieces of some rows, each of them so short that the desktop never
+    /// stutters, also on slow graphics cards.
+    fn in_pieces(&self, rows: u32, first: u32, most: u32, draw: impl Fn(u32, u32)) -> Result<()> {
+        let (mut y, mut n) = (0, first);
+        while y < rows {
+            let t = Instant::now();
+            draw(y, n.min(rows - y));
+            self.wait()?;
+            y += n;
+            match t.elapsed().as_millis() {
+                0..=11 => n = (n * 2).min(most),
+                40.. => n = (n / 2).max(first),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Draws the sky and packs it. That way 8192 x 8192 texels and all smaller levels only need
+    /// 85 MB of graphics memory.
+    fn bake_sky(&self, sky: &ID3D11PixelShader, half: &ID3D11PixelShader, pack: &ID3D11PixelShader) -> Result<ID3D11ShaderResourceView> {
+        const ROWS: u32 = 256;
+        let d = D3D11_TEXTURE2D_DESC {
+            Width: SKY,
+            Height: SKY,
+            MipLevels: SKY.ilog2() - 2, // the last one has 8 x 8 texels
+            ArraySize: 1,
+            Format: DXGI_FORMAT_BC6H_UF16,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            ..Default::default()
+        };
+        let out: ID3D11Texture2D = make(|o| unsafe { self.dev.CreateTexture2D(&d, None, Some(o)) })?;
+        let piece = tex(&self.dev, SKY, ROWS, DXGI_FORMAT_R16G16B16A16_FLOAT, false)?;
+        let small = tex(&self.dev, SKY / 2, SKY / 2, DXGI_FORMAT_R11G11B10_FLOAT, true)?;
+        let packed = tex(&self.dev, SKY / 4, SKY / 8, DXGI_FORMAT_R32G32B32A32_UINT, false)?;
+        // Packs the top left part of a texture and puts it into a level at row y.
+        let put = |from: &Tex, mip: u32, level: u32, y: u32, w: u32, h: u32| {
+            let c = Consts { step: mip as f32, ..Default::default() };
+            self.pass(pack, &[&packed.rtv], (w / 4, h / 4), &[Some(&from.srv)], &c, false);
+            let part = D3D11_BOX { left: 0, top: 0, front: 0, right: w / 4, bottom: h / 4, back: 1 };
+            unsafe { self.ctx.CopySubresourceRegion(&out, level, 0, y, 0, &packed.tex, 0, Some(&part)) };
+        };
+        let c = Consts::default();
+        self.in_pieces(SKY, 8, ROWS, |y, n| {
+            let clip = |top: u32, w: u32, h: u32| Some(RECT { left: 0, top: top as i32, right: w as i32, bottom: (top + h) as i32 });
+            let (full, half_size) = (SKY as f32, SKY as f32 / 2.0);
+            self.pass_at(sky, &[&piece.rtv], [0.0, -(y as f32), full, full], clip(0, SKY, n), &[], &c, false);
+            let at = [0.0, y as f32 / 2.0, half_size, ROWS as f32 / 2.0];
+            self.pass_at(half, &[&small.rtv], at, clip(y / 2, SKY / 2, n / 2), &[Some(&piece.srv)], &c, false);
+            put(&piece, 0, 0, y, SKY, n);
+        })?;
+        unsafe { self.ctx.GenerateMips(&small.srv) };
+        for level in 1..d.MipLevels {
+            put(&small, level - 1, level, 0, SKY >> level, SKY >> level);
+        }
+        make(|o| unsafe { self.dev.CreateShaderResourceView(&out, None, Some(o)) })
     }
 
     fn view(&self, t: Target, scale: f32) -> Result<View> {
@@ -297,7 +442,7 @@ impl Gpu {
             let sh = ((t.h as f32 * scale) as u32).max(64);
 
             // Every screen gets its own view of the hole.
-            let (incl, roll, sx) = [(81.5f32, -9.0f32, 0.10), (76.0, 11.0, -0.12), (84.5, 5.0, 0.06)][t.look % 3];
+            let sx = [0.10, -0.12, 0.06][t.look % 3];
             let aspect = sh as f32 / sw as f32;
             // Portrait screens: keep the whole disk in the picture.
             let tan_x = 0.70 * (0.5625 / aspect).clamp(0.75, 1.6);
@@ -314,14 +459,21 @@ impl Gpu {
                 lens: if t.stars { 0.0 } else { 1.0 },
                 tan_x,
                 aspect,
-                incl: incl.to_radians(),
-                roll: roll.to_radians(),
                 // Stars keep their size on very fine screens.
                 pix_ang: 2.0 * tan_x / (sw as f32).min(2560.0),
-                bloom: if t.stars { 0.045 } else { 0.058 },
-                sky_gain: if t.stars { 1.0 } else { 0.40 }, // the hole is the main thing
-                cam_r: 48.0,
+                bloom: 0.045,
+                sky_gain: if t.stars { 1.0 } else { 0.60 }, // the hole is the main thing
                 ..Default::default()
+            };
+            let key = |n| -> Result<Key> {
+                let map = |format| tex(&self.dev, sw, sh, format, false);
+                let maps = vec![
+                    map(DXGI_FORMAT_R32G32_FLOAT)?,
+                    map(DXGI_FORMAT_R16G16B16A16_UNORM)?,
+                    map(DXGI_FORMAT_R16G16B16A16_UNORM)?,
+                    map(DXGI_FORMAT_R11G11B10_FLOAT)?,
+                ];
+                Ok(Key { n, rows: 0, maps })
             };
             let mut bloom = vec![];
             let (mut bw, mut bh) = (sw / 2, sh / 2);
@@ -330,7 +482,8 @@ impl Gpu {
                 bw /= 2;
                 bh /= 2;
             }
-            let v = View {
+            Ok(View {
+                look: t.look,
                 stars: t.stars,
                 w: t.w,
                 h: t.h,
@@ -338,26 +491,45 @@ impl Gpu {
                 swap,
                 out,
                 out_rtv,
-                maps: if t.stars {
-                    vec![]
-                } else {
-                    vec![
-                        tex(&self.dev, sw, sh, DXGI_FORMAT_R32G32_FLOAT, false)?,
-                        tex(&self.dev, sw, sh, DXGI_FORMAT_R16G16B16A16_UNORM, false)?,
-                        tex(&self.dev, sw, sh, DXGI_FORMAT_R16G16B16A16_UNORM, false)?,
-                        tex(&self.dev, sw, sh, DXGI_FORMAT_R11G11B10_FLOAT, false)?,
-                    ]
-                },
+                keys: RefCell::new(if t.stars { vec![] } else { vec![key(-9)?, key(-8)?, key(-7)?] }),
                 scene: tex(&self.dev, sw, sh, DXGI_FORMAT_R11G11B10_FLOAT, false)?,
                 bloom,
-            };
-            if !v.maps.is_empty() {
-                let r: Vec<_> = v.maps.iter().map(|m| &m.rtv).collect();
-                self.pass(&self.bake, &r, (sw, sh), &[], &v.base, false);
-                self.ctx.Flush();
-            }
-            Ok(v)
+            })
         }
+    }
+
+    /// The settings of a view with the camera at n * KEY seconds.
+    fn aim(v: &View, n: f64) -> Consts {
+        let [incl, roll, cam_r] = camera(v.look, n * KEY);
+        Consts { incl, roll, cam_r, ..v.base }
+    }
+
+    /// Solves the light paths for key n and n + 1 if they are not there yet, and as much of the
+    /// one after that as fits to the moment x between them, 0 to 1.
+    fn solve(&self, v: &View, n: i64, x: f64) -> Result<()> {
+        for (n, part) in [(n, 1.0), (n + 1, 1.0), (n + 2, (1.2 * x).min(1.0))] {
+            let key = &mut v.keys.borrow_mut()[n.rem_euclid(3) as usize];
+            if key.n != n {
+                (key.n, key.rows) = (n, 0);
+            }
+            let (from, to) = (key.rows, (v.scene.h as f64 * part) as u32);
+            if to <= from {
+                continue;
+            }
+            let c = Self::aim(v, n as f64);
+            let r: Vec<_> = key.maps.iter().map(|m| &m.rtv).collect();
+            let rows = |y: u32, n: u32| {
+                let clip = RECT { left: 0, top: (from + y) as i32, right: v.scene.w as i32, bottom: (from + y + n) as i32 };
+                self.pass_at(&self.bake, &r, [0.0, 0.0, v.scene.w as f32, v.scene.h as f32], Some(clip), &[], &c, false);
+            };
+            if to - from > v.scene.h / 8 {
+                self.in_pieces(to - from, 16, to - from, rows)?; // at the start or after a break
+            } else {
+                rows(0, to - from);
+            }
+            key.rows = to;
+        }
+        Ok(())
     }
 
     fn draw(&self, v: &View, time: f64, frame: u32, bright: f32, meteors: bool) -> Result<()> {
@@ -375,7 +547,16 @@ impl Gpu {
             let glow = (p * std::f64::consts::PI).sin().powf(1.3) as f32;
             [3.2 + 6.0 * rnd(0.0), rnd(1.0), (p * FLARE * SPEED) as f32, glow * (0.3 + 0.7 * rnd(2.0))]
         };
-        let mut c = v.base;
+        let n = (time / KEY).floor();
+        let mix = time / KEY - n;
+        if !v.stars {
+            self.solve(v, n as i64, mix)?;
+        }
+        let (mut c, to) = (Self::aim(v, n), Self::aim(v, n + 1.0));
+        c.mix = mix as f32;
+        c.incl += c.mix * (to.incl - c.incl);
+        c.roll += c.mix * (to.roll - c.roll);
+        c.cam_r += c.mix * (to.cam_r - c.cam_r);
         c.azimuth = ((time / 3600.0 + 0.12).fract() * std::f64::consts::TAU) as f32;
         c.gas = (time * SPEED / LIFE).rem_euclid(64.0) as f32;
         c.gas2 = (time * SPEED / LIFE2).rem_euclid(64.0) as f32;
@@ -384,18 +565,36 @@ impl Gpu {
         c.dim = bright;
         c.meteor = if meteors { meteor(time) } else { [-1.0; 4] };
 
+        let gas = &self.gas_map;
+        if !v.stars && self.gas_time.replace(time) != time {
+            c.src_texel = [1.0 / gas.w as f32, 1.0 / gas.h as f32];
+            self.pass(&self.gas, &[&gas.rtv], GAS, &[None, None, None, Some(&self.noise.srv)], &c, false);
+            unsafe { self.ctx.GenerateMips(&gas.srv) };
+            let l = &self.light_map;
+            let srvs = [None, None, None, None, None, None, Some(&gas.srv)];
+            self.pass(&self.light, &[&l.rtv], (l.w, l.h), &srvs, &c, false);
+        }
+
         let s = &v.scene;
+        let keys = v.keys.borrow();
+        let map = |key: i64, k: usize| keys.get((n as i64 + key).rem_euclid(3) as usize).map(|key| &key.maps[k].srv);
         self.pass(
             &self.scene,
             &[&s.rtv],
             (s.w, s.h),
             &[
-                v.maps.first().map(|m| &m.srv),
-                v.maps.get(1).map(|m| &m.srv),
-                v.maps.get(2).map(|m| &m.srv),
+                map(0, 0),
+                map(0, 1),
+                map(0, 2),
                 Some(&self.noise.srv),
-                Some(&self.sky.srv),
-                v.maps.get(3).map(|m| &m.srv),
+                self.sky.as_ref(),
+                map(0, 3),
+                Some(&gas.srv),
+                Some(&self.light_map.srv),
+                map(1, 0),
+                map(1, 1),
+                map(1, 2),
+                map(1, 3),
             ],
             &c,
             false,
@@ -773,11 +972,28 @@ mod tests {
                 ..Default::default()
             };
             let st: ID3D11Texture2D = make(|o| g.dev.CreateTexture2D(&d, None, Some(o))).unwrap();
-            g.ctx.CopyResource(&st, &t.tex);
+            g.ctx.CopySubresourceRegion(&st, 0, 0, 0, 0, &t.tex, 0, None);
             let mut m = D3D11_MAPPED_SUBRESOURCE::default();
             g.ctx.Map(&st, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
             let row = |y: u32| (m.pData as *const u8).add((y * m.RowPitch) as usize);
             (0..t.h).flat_map(|y| std::slice::from_raw_parts(row(y), t.w as usize * size).to_vec()).collect()
+        }
+    }
+
+    /// Writes the maps as raw files to look at them.
+    #[test]
+    #[ignore]
+    fn dump_maps() {
+        let dir = std::env::var("BH_DUMP").unwrap();
+        let g = Gpu::new().unwrap();
+        let v = g.view(Target { hwnd: 0, w: 640, h: 360, stars: false, look: 0, side: 0 }, 1.0).unwrap();
+        g.draw(&v, 960.0, 0, 1.0, false).unwrap();
+        for (name, t, format, size) in [
+            ("noise", &g.noise, DXGI_FORMAT_R8G8B8A8_UNORM, 4),
+            ("gas", &g.gas_map, DXGI_FORMAT_R8G8B8A8_UNORM, 4),
+            ("light", &g.light_map, DXGI_FORMAT_R16G16_FLOAT, 4),
+        ] {
+            std::fs::write(format!("{dir}/{name}.raw"), read(&g, t, format, size)).unwrap();
         }
     }
 
@@ -786,7 +1002,8 @@ mod tests {
         let (w, h) = (2560u32, 1440u32);
         let g = Gpu::new().unwrap();
         let v = g.view(Target { hwnd: 0, w, h, stars: false, look: 0, side: 0 }, 1.0).unwrap();
-        let hits = read(&g, &v.maps[1], DXGI_FORMAT_R16G16B16A16_UNORM, 8);
+        g.solve(&v, 0, 0.0).unwrap();
+        let hits = read(&g, &v.keys.borrow()[0].maps[1], DXGI_FORMAT_R16G16B16A16_UNORM, 8);
         let r = |x: u32, y: u32| {
             let i = (y * w + x) as usize * 8;
             u16::from_le_bytes([hits[i], hits[i + 1]]) as i32
@@ -799,16 +1016,47 @@ mod tests {
         assert_eq!(odd.count(), 0, "pixels with a wrong place on the disk");
     }
 
+    /// Between two solved camera positions the light paths get mixed. Compares that with really
+    /// solving them, at a moment when the camera moves fast.
+    #[test]
+    fn mixed_light_paths_are_right() {
+        let (w, h, n) = (1280u32, 720u32, 193);
+        let g = Gpu::new().unwrap();
+        let v = g.view(Target { hwnd: 0, w, h, stars: false, look: 0, side: 0 }, 1.0).unwrap();
+        g.solve(&v, n, 0.0).unwrap();
+        let keys = v.keys.borrow();
+        let maps = |k: i64| &keys[(n + k).rem_euclid(3) as usize].maps;
+        let r: Vec<_> = maps(2).iter().map(|m| &m.rtv).collect();
+        g.pass(&g.bake, &r, (w, h), &[], &Gpu::aim(&v, n as f64 + 0.5), false);
+        let m: Vec<_> = (0..3).map(|k| read(&g, &maps(k)[1], DXGI_FORMAT_R16G16B16A16_UNORM, 8)).collect();
+        let at = |k: usize, i: usize| u16::from_le_bytes([m[k][2 * i], m[k][2 * i + 1]]) as f64 / 65535.0;
+        let mut off = vec![];
+        for i in (0..(w * h) as usize * 4).step_by(4) {
+            if (0..3).all(|k| at(k, i) > 0.0) {
+                let turn = |k: usize| (at(k, i + 1) - at(2, i + 1) + 0.5).rem_euclid(1.0) - 0.5;
+                let r = 25.5 * ((at(0, i) + at(1, i)) / 2.0 - at(2, i));
+                off.push(r.abs().max((turn(0) + turn(1)).abs() / 2.0 * TAU));
+            }
+        }
+        off.sort_by(f64::total_cmp);
+        let part = |p: f64| off[(off.len() as f64 * p) as usize];
+        println!("{} pixels, off by {:.5} (half), {:.5} (99 %), {:.5} (99.9 %)", off.len(), part(0.5), part(0.99), part(0.999));
+        assert!(off.len() > 50000 && part(0.99) < 0.01 && part(0.999) < 0.03);
+    }
+
     #[test]
     fn light_paths_match_an_independent_solution() {
         const RMIN: f64 = 1.5;
-        const ROUT: f64 = 22.0;
+        const RMAP: f64 = 27.0;
         let (w, h) = (320u32, 180u32);
         let g = Gpu::new().unwrap();
         let v = g.view(Target { hwnd: 0, w, h, stars: false, look: 0, side: 0 }, 1.0).unwrap();
-        let exits = read(&g, &v.maps[0], DXGI_FORMAT_R32G32_FLOAT, 8);
-        let hits: Vec<_> = (1..3).map(|i| read(&g, &v.maps[i], DXGI_FORMAT_R16G16B16A16_UNORM, 8)).collect();
-        let (c, b) = (v.base, 48.0f64);
+        g.solve(&v, 0, 0.0).unwrap();
+        let maps = &v.keys.borrow()[0].maps;
+        let exits = read(&g, &maps[0], DXGI_FORMAT_R32G32_FLOAT, 8);
+        let hits: Vec<_> = (1..3).map(|i| read(&g, &maps[i], DXGI_FORMAT_R16G16B16A16_UNORM, 8)).collect();
+        let c = Gpu::aim(&v, 0.0);
+        let b = c.cam_r as f64;
         let (s, co) = (c.incl as f64).sin_cos();
         let (mut n, mut lost) = ([0; 3], 0);
         let mut worst = [0.0f64; 5]; // hit 1: r, phi. hit 2: r, phi. direction at the end
@@ -861,14 +1109,14 @@ mod tests {
             let averaged = u16s(1)[3] > 0.0; // next to the shadow
             for k in 0..2 {
                 let got = u16s(k);
-                let inside = found.get(k).filter(|f| f.0 > RMIN + 0.02 && f.0 < ROUT - 0.02);
+                let inside = found.get(k).filter(|f| f.0 > RMIN + 0.02 && f.0 < RMAP - 0.02);
                 if let Some((r, phi)) = inside.filter(|_| k == 0 || !averaged) {
                     if got[0] <= 0.0 {
                         lost += 1;
                         continue;
                     }
                     let dphi = got[1] - 0.5 - phi / TAU;
-                    worst[2 * k] = worst[2 * k].max((RMIN + (got[0] - 0.01) / 0.99 * (ROUT - RMIN) - r).abs());
+                    worst[2 * k] = worst[2 * k].max((RMIN + (got[0] - 0.01) / 0.99 * (RMAP - RMIN) - r).abs());
                     worst[2 * k + 1] = worst[2 * k + 1].max((dphi - dphi.round()).abs() * TAU);
                     n[k] += 1;
                 }
