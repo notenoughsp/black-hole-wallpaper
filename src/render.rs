@@ -71,7 +71,8 @@ struct Consts {
     sky_gain: f32,
     never: f32,
     yaw: f32,
-    pad: [f32; 2],
+    gas2: f32,
+    pad: f32,
     meteor: [f32; 4],
     flares: [[f32; 4]; 3],
 }
@@ -237,7 +238,7 @@ impl Gpu {
     ) {
         unsafe {
             let x = &self.ctx;
-            x.PSSetShaderResources(0, Some(&[None, None, None, None, None]));
+            x.PSSetShaderResources(0, Some(&[None, None, None, None, None, None]));
             let r: Vec<_> = rtvs.iter().map(|r| Some((*r).clone())).collect();
             x.OMSetRenderTargets(Some(&r), None);
             if add {
@@ -342,6 +343,7 @@ impl Gpu {
                         tex(&self.dev, sw, sh, DXGI_FORMAT_R32G32_FLOAT, false)?,
                         tex(&self.dev, sw, sh, DXGI_FORMAT_R16G16B16A16_UNORM, false)?,
                         tex(&self.dev, sw, sh, DXGI_FORMAT_R16G16B16A16_UNORM, false)?,
+                        tex(&self.dev, sw, sh, DXGI_FORMAT_R11G11B10_FLOAT, false)?,
                     ]
                 },
                 scene: tex(&self.dev, sw, sh, DXGI_FORMAT_R11G11B10_FLOAT, false)?,
@@ -361,6 +363,7 @@ impl Gpu {
         // carried along by the orbits; two copies fade into each other so that the
         // shear never winds it up completely.
         const LIFE: f64 = 110.0;
+        const LIFE2: f64 = 30.0; // for the fast inner part
         const SPEED: f64 = 2.5; // orbit time per second
         const FLARE: f64 = 44.0; // seconds
         let flare = |k: f64| {
@@ -368,11 +371,12 @@ impl Gpu {
             let (n, p) = (x.floor(), x.fract());
             let rnd = |j: f64| ((n * 0.7548777 + k * 0.31 + j * 0.5698403).fract() * 57.3).fract() as f32;
             let glow = (p * std::f64::consts::PI).sin().powf(1.3) as f32;
-            [6.4 + 4.5 * rnd(0.0), rnd(1.0), (p * FLARE * SPEED) as f32, glow * (0.3 + 0.7 * rnd(2.0))]
+            [3.2 + 6.0 * rnd(0.0), rnd(1.0), (p * FLARE * SPEED) as f32, glow * (0.3 + 0.7 * rnd(2.0))]
         };
         let mut c = v.base;
         c.azimuth = ((time / 3600.0 + 0.12).fract() * std::f64::consts::TAU) as f32;
         c.gas = (time * SPEED / LIFE).rem_euclid(64.0) as f32;
+        c.gas2 = (time * SPEED / LIFE2).rem_euclid(64.0) as f32;
         c.flares = [flare(0.0), flare(1.0), flare(2.0)];
         c.frame = (frame % 64) as f32;
         c.dim = bright;
@@ -390,6 +394,7 @@ impl Gpu {
                 v.maps.get(2).map(|m| &m.srv),
                 Some(&self.noise.srv),
                 Some(&self.sky.srv),
+                v.maps.get(3).map(|m| &m.srv),
             ],
             &c,
             false,
@@ -407,8 +412,7 @@ impl Gpu {
             self.pass(&self.up, &[&dst.rtv], (dst.w, dst.h), &[Some(&src.srv)], &c, true);
         }
         c.bloom = v.base.bloom;
-        let wide = &v.bloom[2.min(v.bloom.len() - 1)];
-        let srvs = [Some(&s.srv), Some(&v.bloom[0].srv), Some(&wide.srv)];
+        let srvs = [Some(&s.srv), Some(&v.bloom[0].srv)];
         self.pass(&self.fin, &[&v.out_rtv], (v.w, v.h), &srvs, &c, false);
         if let Some(sc) = &v.swap {
             unsafe { sc.Present(0, DXGI_PRESENT(0)).ok()? };
@@ -722,4 +726,151 @@ fn save(g: &Gpu, out: &ID3D11Texture2D, w: u32, h: u32, path: &str) -> Result<()
         let _ = std::fs::write(path, o);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f64::consts::{PI, TAU};
+
+    const A: f64 = 0.9;
+
+    /// Everything that drives a light path near a spinning hole, for energy e and angular
+    /// momentum l. The path follows from its slopes alone, so this shares no formula with
+    /// the shader.
+    fn pot(r: f64, th: f64, e: f64, l: f64) -> f64 {
+        let k = (r * r + A * A) * e - A * l;
+        -k * k / (r * r - 2.0 * r + A * A) + (l / th.sin() - A * e * th.sin()).powi(2)
+    }
+
+    /// y = r, theta, phi, t, p_r, p_theta
+    fn slope(y: [f64; 6], l: f64) -> [f64; 6] {
+        let [r, th, _, _, pr, pt] = y;
+        let h = 1e-5;
+        let d = |f: &dyn Fn(f64) -> f64| (f(h) - f(-h)) / (4.0 * h);
+        [
+            (r * r - 2.0 * r + A * A) * pr,
+            pt,
+            d(&|x| pot(r, th, 1.0, l + x)),
+            -d(&|x| pot(r, th, 1.0 + x, l)),
+            -(r - 1.0) * pr * pr - d(&|x| pot(r + x, th, 1.0, l)),
+            -d(&|x| pot(r, th + x, 1.0, l)),
+        ]
+    }
+
+    fn read(g: &Gpu, t: &Tex, format: DXGI_FORMAT, size: usize) -> Vec<u8> {
+        unsafe {
+            let d = D3D11_TEXTURE2D_DESC {
+                Width: t.w,
+                Height: t.h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_STAGING,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                ..Default::default()
+            };
+            let st: ID3D11Texture2D = make(|o| g.dev.CreateTexture2D(&d, None, Some(o))).unwrap();
+            g.ctx.CopyResource(&st, &t.tex);
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            g.ctx.Map(&st, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
+            let row = |y: u32| (m.pData as *const u8).add((y * m.RowPitch) as usize);
+            (0..t.h).flat_map(|y| std::slice::from_raw_parts(row(y), t.w as usize * size).to_vec()).collect()
+        }
+    }
+
+    #[test]
+    fn light_paths_match_an_independent_solution() {
+        const RMIN: f64 = 1.9;
+        const ROUT: f64 = 22.0;
+        let (w, h) = (320u32, 180u32);
+        let g = Gpu::new().unwrap();
+        let v = g.view(Target { hwnd: 0, w, h, stars: false, look: 0, side: 0 }, 1.0).unwrap();
+        let exits = read(&g, &v.maps[0], DXGI_FORMAT_R32G32_FLOAT, 8);
+        let hits: Vec<_> = (1..3).map(|i| read(&g, &v.maps[i], DXGI_FORMAT_R16G16B16A16_UNORM, 8)).collect();
+        let (c, b) = (v.base, 48.0f64);
+        let (s, co) = (c.incl as f64).sin_cos();
+        let (mut n, mut lost) = ([0; 3], 0);
+        let mut worst = [0.0f64; 5]; // hit 1: r, phi. hit 2: r, phi. direction at the end
+        for (x, y) in (3..h).step_by(6).flat_map(|y| (3..w).step_by(6).map(move |x| (x, y))) {
+            // Same camera as in the shader
+            let px = ((x as f64 + 0.5) / w as f64 * 2.0 - 1.0) * c.tan_x as f64 - c.shift[0] as f64;
+            let py = -((y as f64 + 0.5) / h as f64 * 2.0 - 1.0) * (c.tan_x * c.aspect) as f64 - c.shift[1] as f64;
+            let (sr, cr) = (c.roll as f64).sin_cos();
+            let (vx, vy) = (cr * px - sr * py, sr * px + cr * py);
+            let len = (1.0 + vx * vx + vy * vy).sqrt();
+            // Direction of flight of the light that arrives: outwards, along theta, along phi
+            let (nr, nt, np) = (1.0 / len, vy / len, -vx / len);
+            let (sig, dl) = (b * b + (A * co).powi(2), b * b - 2.0 * b + A * A);
+            let m = (b * b + A * A).powi(2) - A * A * dl * s * s;
+            let gp = (m / sig).sqrt() * s;
+            let e = (sig * dl / m).sqrt() + 2.0 * A * b / m * gp * np;
+            let l = gp * np / e;
+            let mut y6 = [b, c.incl as f64, 0.0, 0.0, (sig / dl).sqrt() * nr / e, sig.sqrt() * nt / e];
+            let mut found = vec![];
+            let mut end = None;
+            for _ in 0..60000 {
+                let k1 = slope(y6, l);
+                let dt = -0.004 / ((k1[0] / y6[0]).abs() + k1[1].abs() + k1[2].abs() + 1.0);
+                let go = |k: [f64; 6], f: f64| std::array::from_fn(|i| y6[i] + f * dt * k[i]);
+                let k2 = slope(go(k1, 0.5), l);
+                let k3 = slope(go(k2, 0.5), l);
+                let k4 = slope(go(k3, 1.0), l);
+                let z: [f64; 6] = std::array::from_fn(|i| y6[i] + dt / 6.0 * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]));
+                let (p, q) = (y6[1] - PI / 2.0, z[1] - PI / 2.0);
+                if p * q < 0.0 {
+                    let f = p / (p - q);
+                    let at = |i: usize| y6[i] + f * (z[i] - y6[i]);
+                    let r = at(0);
+                    found.push((r, at(2) + (-at(3) - b) / (r.powf(1.5) + A)));
+                }
+                y6 = z;
+                if y6[0] < 1.47 {
+                    break;
+                }
+                if y6[0] > 1e5 {
+                    end = Some([y6[1].sin() * y6[2].cos(), y6[1].sin() * y6[2].sin(), y6[1].cos()]);
+                    break;
+                }
+            }
+            let at = (y * w + x) as usize * 8;
+            let u16s = |k: usize| -> [f64; 4] {
+                std::array::from_fn(|i| u16::from_le_bytes([hits[k][at + 2 * i], hits[k][at + 2 * i + 1]]) as f64 / 65535.0)
+            };
+            let f32s = |i: usize| f32::from_le_bytes(exits[at + i..at + i + 4].try_into().unwrap()) as f64;
+            let averaged = u16s(1)[3] > 0.0; // next to the shadow
+            for k in 0..2 {
+                let got = u16s(k);
+                let inside = found.get(k).filter(|f| f.0 > RMIN + 0.02 && f.0 < ROUT - 0.02);
+                if let Some((r, phi)) = inside.filter(|_| k == 0 || !averaged) {
+                    if got[0] <= 0.0 {
+                        lost += 1;
+                        continue;
+                    }
+                    let dphi = got[1] - 0.5 - phi / TAU;
+                    worst[2 * k] = worst[2 * k].max((RMIN + (got[0] - 0.01) / 0.99 * (ROUT - RMIN) - r).abs());
+                    worst[2 * k + 1] = worst[2 * k + 1].max((dphi - dphi.round()).abs() * TAU);
+                    n[k] += 1;
+                }
+            }
+            if !averaged {
+                if end.is_some() != (f32s(0) >= 0.0) {
+                    lost += 1;
+                } else if let Some(d) = end {
+                    let (ex, ey) = (f32s(0) * 2.0 - 1.0, f32s(4) * 2.0 - 1.0);
+                    let ez = 1.0 - ex.abs() - ey.abs();
+                    let t = (-ez).max(0.0);
+                    let o = [ex - t * ex.signum(), ey - t * ey.signum(), ez];
+                    let len = o.iter().map(|v| v * v).sum::<f64>().sqrt();
+                    let off = (0..3).map(|i| (o[i] / len - d[i]).powi(2)).sum::<f64>().sqrt();
+                    worst[4] = worst[4].max(off);
+                    n[2] += 1;
+                }
+            }
+        }
+        println!("compared {n:?}, different fate {lost}, largest difference {worst:.5?}");
+        assert!(lost == 0 && n.iter().all(|n| *n > 20));
+        assert!(worst[0] < 0.01 && worst[1] < 0.01 && worst[2] < 0.03 && worst[3] < 0.03 && worst[4] < 0.002);
+    }
 }

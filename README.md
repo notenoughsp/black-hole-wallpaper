@@ -31,13 +31,20 @@ Command line:
 ## How it works
 
 - `src/shader.hlsl`
-  - Light paths around a non-rotating black hole (Schwarzschild). They are solved once per pixel at the
-    start, because the camera circles around the axis of the disk. Each frame only looks up the result.
-  - The gas is a tileable pattern that is carried along by the orbits, with haze above it, hot clouds
-    that flare up, and the exact Doppler and gravity shift: blue-white where it comes towards us,
-    ember red where it moves away.
-  - The sky (milky way, six gas clouds, dust) is painted once into a map at the start. The stars are
-    drawn on top each frame, so they stay sharp. One trip around the sky takes an hour.
+  - Light paths around a black hole that spins with 90 % of the possible speed (Kerr metric). The spin
+    pushes the shadow to one side, flattens it, and lets the disk reach much closer to the hole. The
+    paths are solved once per pixel at the start, because the camera circles around the axis of the
+    disk. Each frame only looks up the result. A test compares them with an independent solution.
+  - The temperature of the gas follows the standard model of thin disks (Page and Thorne 1974) and its
+    color is the one of a glowing body at that temperature. Doppler and gravity shift are exact: bright
+    blue-white where the gas comes towards us, dim orange where it moves away. The light also needs
+    its time, so distant parts of the disk are seen at an earlier moment.
+  - Not like in nature, so that there is something to see: real disks are millions of degrees hot and
+    almost only blue-white, and the range from bright to dark is squeezed like in a photo with several
+    exposures.
+  - The sky (milky way, six gas clouds with real depth, lit by the young stars in them) is painted once
+    into a map at the start. The stars are drawn on top each frame, so they stay sharp, and next to the
+    hole they stay points that get brighter or fainter. One trip around the sky takes an hour.
   - A screen with only stars shows the sky next to the screen with the hole, so clouds wander from one
     to the other. Every 19 seconds a shooting star crosses it.
 - `src/render.rs`: Direct3D 11, own thread. After a lost graphics device it starts over (not tested yet).
@@ -49,7 +56,7 @@ Command line:
 
 ## Build
 
-Needs Rust with the MSVC toolchain. Run `cargo build --release`, then copy `target\release\black-hole.exe`
+Needs Rust with the MSVC toolchain. `cargo test` needs a graphics card. Run `cargo build --release`, then copy `target\release\black-hole.exe`
 to `BlackHole.exe`. The first start after a build takes a moment longer, because the graphics driver
 compiles the shaders.
 
